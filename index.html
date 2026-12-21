@@ -67,7 +67,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     </div></div>
   </div>
   <div class="panel">
-    <input type="file" id="file" accept="video/*" hidden>
+    <input type="file" id="file" accept="video/*,.mp4,.mov,.m4v,.webm" hidden>
     <div class="row">
       <label class="f">Hitting hand<select id="hand"><option value="R">Right-handed</option><option value="L">Left-handed</option></select></label>
       <label class="f">Frames per second to check<select id="fps"><option value="30">30 (fast)</option><option value="60">60 (more detail)</option></select></label>
@@ -86,6 +86,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <button class="go" id="go" disabled>Analyse serve</button>
     <div class="prog"><i id="bar"></i></div>
     <div id="status">Page didn’t start. Open it from its https link, not from the downloaded file.</div>
+    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 7)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
     <div id="lostfile">The page reloaded. <label for="file">Choose the video again</label> to see the snapshots.</div>
     <p class="tip">Film on a tripod, not handheld. Tip: drag the video to just before the toss and tap “Set start here”, then just after landing for the end. Shorter clips analyse faster.</p>
   </div>
@@ -181,7 +182,8 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 import { analyze, IDX, BONES } from './analyze.js';
 {
 const $ = id => document.getElementById(id);
-addEventListener('error', e => { const s = $('status'); if (s) s.textContent = 'Error: ' + e.message; });
+addEventListener('error', e => { const s = $('status'); if (s) s.textContent = 'Error: ' + e.message; const d = document.getElementById('diaglog'); if (d) d.textContent += 'page error: ' + e.message + '\n'; });
+addEventListener('unhandledrejection', e => { const d = document.getElementById('diaglog'); if (d) d.textContent += 'promise error: ' + (e.reason?.message || e.reason) + '\n'; });
 // Official Google sources for the pose model and runtime
 const WASM = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
 const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
@@ -194,15 +196,28 @@ const bar = f => { $('bar').style.width = (f * 100).toFixed(1) + '%'; };
 const fmt = t => (Math.round(t * 100) / 100).toFixed(2) + ' s';
 
 // ---------- video loading ----------
+const dlog = m => { const el = $('diaglog'); if (el) el.textContent += `${(performance.now() / 1000).toFixed(1)}s  ${m}\n`; };
+dlog(`page started · ${navigator.userAgent.replace(/^Mozilla\/5.0 /, '').slice(0, 90)}`);
+$('diagcopy').onclick = async () => { try { await navigator.clipboard.writeText($('diaglog').textContent); $('diagcopy').textContent = 'Copied'; } catch (e) { $('diagcopy').textContent = 'Copy blocked: take a screenshot'; } };
+document.querySelectorAll('label[for=file]').forEach(l => l.addEventListener('click', () => dlog('video picker opened')));
+let watchdog = 0;
+['loadstart', 'loadedmetadata', 'loadeddata', 'canplay', 'stalled', 'suspend', 'abort', 'emptied'].forEach(ev => vid.addEventListener(ev, () => dlog(`video: ${ev}${ev === 'loadedmetadata' ? ` ${vid.videoWidth}×${vid.videoHeight}, ${vid.duration?.toFixed?.(2)} s` : ''}`)));
+$('file').addEventListener('input', () => dlog('picker: input event'));
+$('file').addEventListener('cancel', () => dlog('picker: cancelled'));
 $('file').addEventListener('change', e => {
-  const f = e.target.files[0]; if (!f) return;
+  const f = e.target.files[0];
+  dlog(f ? `picker: got "${f.name}", ${f.type || 'no type'}, ${(f.size / 1e6).toFixed(1)} MB` : 'picker: no file returned');
+  if (!f) { status('No video came back from the picker. Try choosing it from the Files app instead of Photos.'); return; }
   if (vid.src) URL.revokeObjectURL(vid.src);
   res = null; $('report').style.display = 'none';
   vid.src = URL.createObjectURL(f); vid.load();
   $('empty').style.display = 'none'; $('lostfile').style.display = 'none';
   status(`Loading ${f.name} (${(f.size / 1e6).toFixed(0)} MB)…`);
+  e.target.value = ''; // so choosing the same video again still works
+  clearTimeout(watchdog);
+  watchdog = setTimeout(() => { if (!metaDone) { dlog('video: no metadata after 8 s'); status('The video hasn’t opened after 8 seconds. Open “Diagnostics” below and send a screenshot to Claude.'); $('diag').open = true; } }, 8000);
 });
-vid.addEventListener('error', () => { status('This browser can’t open that video format. On iPhone, set Camera > Formats to “Most Compatible”, or try the video in Chrome.'); $('empty').style.display = 'grid'; });
+vid.addEventListener('error', () => { dlog(`video: error code ${vid.error?.code} ${vid.error?.message || ''}`); if (!vid.getAttribute('src')) return; status('This browser can’t open that video format. On iPhone, set Camera > Formats to “Most Compatible”, or try the video in Chrome.'); $('empty').style.display = 'grid'; });
 let metaDone = false;
 const onMeta = () => {
   if (metaDone || !vid.duration) return; metaDone = true;
