@@ -29,8 +29,8 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 .top p{margin:6px 0 0;color:#d6e3f5;max-width:62ch;font-size:15px}
 .stagebox{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:20px;padding:20px 0}
 @media(max-width:820px){.stagebox{grid-template-columns:minmax(0,1fr)}}
-.stage{position:relative;background:#0a1626;border-radius:14px;overflow:hidden;aspect-ratio:16/10;display:grid;place-items:center}
-.stage video{width:100%;height:100%;object-fit:contain;display:block}
+.stage{position:relative;background:#0a1626;border-radius:14px;overflow:hidden;aspect-ratio:16/10;width:100%;max-height:72svh;justify-self:center}
+.stage video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block}
 .stage canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:#cfe0f5;padding:20px}
 .empty label{display:inline-flex;align-items:center;min-height:48px;padding:0 20px;background:var(--ball);color:#10203a;border-radius:12px;font-weight:700;cursor:pointer;margin-top:12px}
@@ -84,7 +84,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <div class="prog"><i id="bar"></i></div>
     <div id="status">Page didn’t start. Open it from its https link, not from the downloaded file.</div>
     <div id="lostfile">The page reloaded. <label for="file">Choose the video again</label> to see the snapshots.</div>
-    <p class="tip">Tip: drag the video to just before the toss and tap “Set start here”, then just after landing for the end. Shorter clips analyse faster.</p>
+    <p class="tip">Film on a tripod, not handheld. Tip: drag the video to just before the toss and tap “Set start here”, then just after landing for the end. Shorter clips analyse faster.</p>
   </div>
 </section>
 
@@ -183,6 +183,7 @@ addEventListener('error', e => { const s = $('status'); if (s) s.textContent = '
 const WASM = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
 const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
 const vid = $('vid'), ov = $('ov'), ctx = ov.getContext('2d');
+const grab = document.createElement('canvas'), gctx = grab.getContext('2d', { willReadFrequently: true });
 let lm = null, frames = [], res = null, A = 0, B = 0, tsBase = 0, busy = false, cur = -1;
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const status = t => { $('status').textContent = t; };
@@ -203,6 +204,8 @@ let metaDone = false;
 const onMeta = () => {
   if (metaDone || !vid.duration) return; metaDone = true;
   if (!res) { A = 0; B = vid.duration; }
+  const ar = vid.videoWidth / vid.videoHeight || 16 / 10, st = $('stage');
+  st.style.aspectRatio = `${vid.videoWidth} / ${vid.videoHeight}`; st.style.width = `min(100%, calc(72svh * ${ar.toFixed(4)}))`;
   updTrim(); ['setA', 'setB', 'go'].forEach(i => $(i).disabled = false);
   status(`Video ready: ${fmt(vid.duration)} long. ${vid.duration > 15 ? 'Trimming to just the serve will be much faster.' : ''}`);
   sizeOv(); if (res) { drawKeys(); show(res.phases.contact); }
@@ -228,7 +231,7 @@ async function getModel() {
   const fileset = { wasmLoaderPath: WASM + '/vision_wasm_internal.js', wasmBinaryPath: WASM + '/vision_wasm_internal.wasm' };
   status('Starting the pose model…');
   const opt = d => ({ baseOptions: { modelAssetBuffer: buf, delegate: d }, runningMode: 'VIDEO', numPoses: 3, minPoseDetectionConfidence: 0.4, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4 });
-  try { lm = await PoseLandmarker.createFromOptions(fileset, opt('GPU')); }
+  try { if (location.hash === '#cpu') throw 0; lm = await PoseLandmarker.createFromOptions(fileset, opt('GPU')); }
   catch (e) { lm = await PoseLandmarker.createFromOptions(fileset, opt('CPU')); }
   return lm;
 }
@@ -264,7 +267,8 @@ $('go').onclick = async () => {
     for (let i = 0; i < n && busy; i++) {
       await seek(A + i / fps);
       tsBase += 34;
-      const r = model.detectForVideo(vid, tsBase);
+      grab.width = W; grab.height = H; gctx.drawImage(vid, 0, 0, W, H);
+      const r = model.detectForVideo(grab, tsBase);
       frames.push(pick(r.landmarks, W, H));
       if (i % 3 === 0) { const el = (performance.now() - t0) / 1000, left = el / (i + 1) * (n - i - 1); bar(0.5 + 0.5 * (i + 1) / n); status(`Checking frame ${i + 1} of ${n}, about ${Math.ceil(left)} s left`); drawPose(frames[i]); }
     }

@@ -30,9 +30,45 @@ export function smooth(frames, w = 1) {
   });
 }
 
+// Pose models sometimes swap left and right limbs between frames (common side-on).
+// Keep each limb on the side that best continues the previous frame.
+const PAIRS = [[[25, 27, 29, 31], [26, 28, 30, 32]]]; // legs only: arm swaps are rarer and fast swings fool this check
+export function unswap(frames) {
+  const out = []; let prev = null;
+  for (const f of frames) {
+    if (!f) { out.push(null); continue; }
+    const g = f.map(p => ({ ...p }));
+    if (prev) for (const [A, B] of PAIRS) {
+      let keep = 0, swap = 0;
+      for (let k = 0; k < A.length; k++) {
+        keep += dist(g[A[k]], prev[A[k]]) + dist(g[B[k]], prev[B[k]]);
+        swap += dist(g[A[k]], prev[B[k]]) + dist(g[B[k]], prev[A[k]]);
+      }
+      if (swap < 0.6 * keep) for (let k = 0; k < A.length; k++) { const t = g[A[k]]; g[A[k]] = g[B[k]]; g[B[k]] = t; }
+    }
+    out.push(g); prev = g;
+  }
+  return out;
+}
+const medFilt = (arr, w = 3) => arr.map((v, i) => { if (!Number.isFinite(v)) return v; const s = []; for (let k = i - w; k <= i + w; k++) if (Number.isFinite(arr[k])) s.push(arr[k]); s.sort((a, b) => a - b); return s[s.length >> 1]; });
+
 export function analyze(raw, opts) {
   const fps = opts.fps || 30, slow = opts.slow || 1, R = opts.hand !== 'L';
-  const F = smooth(raw, 1);
+  // Drop glitch frames: body size far from normal, or hips/knees jumping more than the body can move
+  const tl = f => f ? dist(mid(f[11], f[12]), mid(f[23], f[24])) : NaN;
+  const Lm = median(raw.map(tl));
+  let prevOk = null, prevI = -1, rejects = 0;
+  const clean = raw.map((f, i) => {
+    if (!f) return null;
+    const l = tl(f);
+    if (!(l > 0.75 * Lm && l < 1.3 * Lm)) return null;
+    if (prevOk && rejects < 8) {
+      const jump = Math.max(...[23, 24, 25, 26].map(k => dist(f[k], prevOk[k])));
+      if (jump > 0.35 * Lm * Math.max(1, 4 / slow) * Math.min(i - prevI, 2)) { rejects++; return null; }
+    }
+    prevOk = f; prevI = i; rejects = 0; return f;
+  });
+  const F = smooth(unswap(clean), 1);
   const n = F.length, warnings = [];
   const valid = F.map((f, i) => f ? i : -1).filter(i => i >= 0);
   if (valid.length < 10) return { error: 'No player was found in enough frames. Film side-on with the whole body in view, and good light.' };
@@ -51,29 +87,34 @@ export function analyze(raw, opts) {
   const L = median(valid.map(i => dist(sho(i), hip(i))));
   if (!(L > 0)) return { error: 'Could not measure the body. Make sure the shoulders and hips are visible.' };
 
-  const knee = i => {
+  const knee0 = i => {
     const a = ang(P(i, 'lh'), P(i, 'lk'), P(i, 'la')), b = ang(P(i, 'rh'), P(i, 'rk'), P(i, 'ra'));
     return Math.min(Number.isFinite(a) ? a : 999, Number.isFinite(b) ? b : 999) === 999 ? NaN : Math.min(Number.isFinite(a) ? a : 999, Number.isFinite(b) ? b : 999);
   };
-  const elbowH = i => ang(P(i, H.s), P(i, H.e), P(i, H.w));
+  const kneeS = medFilt(F.map((f, i) => f ? knee0(i) : NaN));
+  const knee = i => kneeS[i];
+  const elbowHS = medFilt(F.map((f, i) => f ? ang(P(i, H.s), P(i, H.e), P(i, H.w)) : NaN));
+  const elbowH = i => elbowHS[i];
   const elbowT = i => ang(P(i, T.s), P(i, T.e), P(i, T.w));
 
   // Contact: hitting wrist at its highest point
-  const c = argBest(valid, i => P(i, H.w).v > 0.3 ? P(i, H.w).y : NaN, (a, b) => a < b);
+  const c = argBest(valid, i => P(i, H.w).v > 0.3 ? P(i, H.w).y - P(i, H.s).y : NaN, (a, b) => a < b);
   if (c < 0) return { error: 'The hitting arm was not visible clearly enough. Check the hand setting (right or left).' };
   if (c < frames(0.4)) warnings.push('Contact is very close to the start of the clip. Start the clip about 2 seconds before contact.');
   if (n - 1 - c < frames(0.3)) warnings.push('The clip ends right after contact, so landing and finish can’t be judged. Keep filming for about 1 second after contact.');
 
   // Toss peak: tossing wrist highest in the 2 s before contact
-  const tp = argBest(inRange(c - frames(2), c), i => P(i, T.w).y, (a, b) => a < b);
-  // Trophy: deepest knee bend in the 1.5 s before contact
-  let t = argBest(inRange(c - frames(1.5), c - Math.max(1, frames(0.08))), knee, (a, b) => a < b);
-  if (t < 0) { t = tp >= 0 ? tp : c; warnings.push('Knees not clearly visible, so the trophy position is estimated from the toss.'); }
+  const tp = argBest(inRange(c - frames(2), c), i => P(i, T.w).y - P(i, T.s).y, (a, b) => a < b);
+  // Trophy: tossing arm at its highest. Knee bend: deepest bend from trophy until just before contact.
+  let t = tp;
+  if (t < 0) { t = Math.max(0, c - frames(0.5)); warnings.push('Tossing arm not clear, so the trophy position is estimated.'); }
+  const kIdx = argBest(inRange(t, c - Math.max(1, frames(0.05))), knee, (a, b) => a < b);
+  if (kIdx < 0) warnings.push('Knees not clearly visible.');
   // Racket drop: hitting elbow most bent between trophy and contact
-  let d = argBest(inRange(t, c - 1), elbowH, (a, b) => a < b);
+  let d = argBest(inRange(t, c - 1), i => P(i, H.w).y - P(i, H.s).y, (a, b) => a > b); // hitting hand lowest behind the back
   if (d < 0) d = t;
-  // Landing: lowest hip point within 1 s after contact
-  const after = inRange(c + 1, c + frames(1));
+  // Landing: lowest hip point within 0.6 s after contact
+  const after = inRange(c + 1, c + frames(0.6));
   const l = after.length ? argBest(after, i => hip(i).y, (a, b) => a > b) : c;
 
   // Serving direction (+1 = towards larger x)
@@ -90,17 +131,17 @@ export function analyze(raw, opts) {
   const r = (v, p = 0) => Number.isFinite(v) ? +v.toFixed(p) : null;
 
   // 1 Knee bend at trophy
-  const kT = knee(t);
-  add('knee', 'Knee bend at trophy', r(kT), '°',
+  const kT = kIdx >= 0 ? knee(kIdx) : NaN;
+  add('knee', 'Deepest knee bend', r(kT), '°',
     !Number.isFinite(kT) ? 'na' : kT <= 140 && kT >= 95 ? 'good' : kT < 95 ? 'ok' : kT <= 155 ? 'ok' : 'work',
     !Number.isFinite(kT) ? 'Knees not visible.' : kT < 95 ? 'Very deep bend. Check it isn’t slowing the rhythm.' : kT <= 140 ? 'Good loading of the legs.' : kT <= 155 ? 'Some bend. A little more knee flex at the trophy adds power.' : 'Legs are nearly straight. Bend the knees at the trophy to load up.',
-    'Legs', 'Knee angle (180° = straight). Starter target: 110–140°.');
+    'Legs', 'Smallest knee angle between trophy and contact (180° = straight). Starter target: 110–140°. Only reliable when filmed exactly side-on.');
   // 2 Leg drive
-  const drive = (hip(t).y - hip(c).y) / L;
+  const drive = (hip(kIdx >= 0 ? kIdx : t).y - hip(c).y) / L;
   add('drive', 'Leg drive (hip rise)', r(drive, 2), '× torso',
     drive >= 0.2 ? 'good' : drive >= 0.1 ? 'ok' : 'work',
     drive >= 0.2 ? 'Strong push up into the ball.' : drive >= 0.1 ? 'Some drive. Push up harder from the bent knees.' : 'Little upward drive. Push up from the legs into contact.',
-    'Legs', 'How far the hips rise from trophy to contact, in torso lengths. Starter target: 0.2 or more.');
+    'Legs', 'How far the hips rise from the deepest knee bend to contact, in torso lengths. Needs a still camera. Starter target: 0.2 or more.');
   // 3 Toss arm
   const tE = tp >= 0 ? elbowT(tp) : NaN;
   add('toss', 'Tossing arm straight', r(tE), '°',
@@ -115,7 +156,7 @@ export function analyze(raw, opts) {
   add('drop', 'Racket drop (elbow bend)', r(dE), '°',
     !Number.isFinite(dE) ? 'na' : dE <= 90 ? 'good' : dE <= 110 ? 'ok' : 'work',
     !Number.isFinite(dE) ? 'Hitting arm not visible.' : dE <= 90 ? `Deep drop.${elbUp < -0.1 ? ' But the elbow sits low. Keep it at shoulder height or higher.' : ''}` : dE <= 110 ? 'Medium drop. Let the racket fall deeper behind the back.' : 'Shallow drop. Relax the arm and let the racket head fall behind the back.',
-    'Swing', 'Most bent the hitting elbow gets between trophy and contact. Starter target: 90° or less.');
+    'Swing', 'Hitting elbow angle when the hand is lowest behind the back. Starter target: 90° or less. Reads too straight if the camera is behind the player.');
   // 5 Reach at contact
   const cE = elbowH(c), reach = (P(c, 'nose').y - P(c, H.w).y) / L;
   add('ext', 'Arm extension at contact', r(cE), '°',
@@ -146,8 +187,10 @@ export function analyze(raw, opts) {
   });
   let ordered = peaks.every(p => p.i >= 0), firstBad = null;
   for (let k = 1; k < peaks.length && ordered; k++) if (peaks[k].i < peaks[k - 1].i) { ordered = false; firstBad = `${peaks[k].name} peaks before ${peaks[k - 1].name.toLowerCase()}`; }
-  add('chain', 'Kinetic chain order', ordered ? 'In order' : 'Out of order', '', ordered ? 'good' : 'work',
-    ordered ? 'Hips, shoulder, elbow, then wrist peak in sequence. Energy flows up the chain.' : `${firstBad || 'Sequence unclear'}. Start the swing from the legs and hips, and let the arm come last.`,
+  let gap = 0, tot = 0; for (let i = c - frames(0.15); i <= c + frames(0.05); i++) { if (i < 0 || i >= n) continue; tot++; if (!F[i]) gap++; }
+  const blurred = tot && gap / tot > 0.25;
+  add('chain', 'Kinetic chain order', blurred ? 'Unclear' : ordered ? 'In order' : 'Out of order', '', blurred ? 'na' : ordered ? 'good' : 'work',
+    blurred ? `The arm was too blurred to track in ${Math.round(100 * gap / tot)}% of frames around contact, so the timing can’t be trusted. Higher slow-motion or brighter light helps.` : ordered ? 'Hips, shoulder, elbow, then wrist peak in sequence. Energy flows up the chain.' : `${firstBad || 'Sequence unclear'}. Start the swing from the legs and hips, and let the arm come last.`,
     'Rhythm', `Peak speed times vs contact: ${peaks.map(p => `${p.name} ${p.ms ?? '–'} ms`).join(', ')}. At ${Math.round(fps * slow)} fps, each frame is ${Math.round(dtMs)} ms.`);
   add('tempo', 'Trophy to contact', Math.round((c - t) * dtMs), 'ms', 'info', 'Shown for reference. Track it across serves for rhythm.', 'Rhythm', 'Time from the trophy position to contact.');
   // 9 Landing
@@ -174,5 +217,5 @@ export function analyze(raw, opts) {
   }
 
   const series = F.map((f, i) => f ? { i, knee: knee(i), wrist: (hip(i).y - P(i, H.w).y) / L } : null);
-  return { L, dir, phases: { toss: tp, trophy: t, drop: d, contact: c, landing: l }, metrics: M, series, warnings, peaks, n, fps, slow };
+  return { L, dir, phases: { toss: tp, trophy: t, knee: kIdx, drop: d, contact: c, landing: l }, metrics: M, series, warnings, peaks, n, fps, slow };
 }
