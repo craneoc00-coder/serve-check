@@ -129,15 +129,40 @@ export function analyze(raw, opts) {
   if (kIdx < 0) warnings.push('Knees not clearly visible.');
   const t = kIdx >= 0 ? kIdx : t0;
   // Racket drop: hitting hand lowest behind the back between trophy and contact
-  let d = argBest(inRange(t, c - 1), i => P(i, H.w).y - P(i, H.s).y, (a, b) => a > b); // hitting hand lowest behind the back
+  // The racket head falls behind the back while the elbow rises, so the hand is NOT at its lowest here.
+  // Deepest drop = forearm pointing most steeply down (hand below elbow) while the elbow is up near shoulder height.
+  const fDown = i => { const e = P(i, H.e), w = P(i, H.w), len = dist(e, w); return len > 0 ? (w.y - e.y) / len : NaN; };
+  const elbowUpAt = i => (P(i, H.s).y - P(i, H.e).y) / LL[i];
+  const dWin = inRange(t, c - 1);
+  let d = argBest(dWin.filter(i => elbowUpAt(i) >= -0.15), fDown, (a, b) => a > b);
+  if (d < 0) d = argBest(dWin, fDown, (a, b) => a > b);
   if (d < 0) d = t;
-  // Landing: lowest hip point within 0.6 s after contact
-  const after = inRange(c + 1, c + frames(0.6));
-  const l = after.length ? argBest(after, i => hip(i).y, (a, b) => a > b) : c;
+  // Landing: first touchdown after contact = a foot that has come down and stopped moving down
+  const after = inRange(c + 1, c + frames(0.8));
+  const lastValid = valid[valid.length - 1];
+  const touchdown = side => {
+    let top = Infinity;
+    for (let k = 0; k < after.length - 1; k++) {
+      const i = after[k], j = after[k + 1], y = P(i, side.a).y;
+      top = Math.min(top, y);
+      const fell = (y - top) / LL[i], speed = (P(j, side.a).y - y) / LL[i] / (j - i) * fps * slow; // torso lengths per real second
+      if (fell >= 0.08 && speed < 0.5) return i;
+    }
+    return -1;
+  };
+  let tdT = -1, tdH = -1, l = -1;
+  if (lastValid - c < frames(0.25)) warnings.push('The clip ends before the player lands, so landing isn’t checked. Keep filming about 1 second after contact.');
+  else {
+    tdT = touchdown(T); tdH = touchdown(H);
+    const tds = [tdT, tdH].filter(i => i >= 0);
+    l = tds.length ? Math.min(...tds) : -1;
+    if (l < 0) warnings.push('No clear landing found after contact (feet not clearly coming down), so landing isn’t checked.');
+  }
 
   // Serving direction (+1 = towards larger x)
-  let dir = Math.sign(hip(l).x - hip(t).x);
-  if (side && Math.abs(hip(l).x - hip(t).x) < 0.1 * L) {
+  const lD = lastValid; // most forward travel to judge direction
+  let dir = Math.sign(hip(lD).x - hip(t).x);
+  if (side && Math.abs(hip(lD).x - hip(t).x) < 0.1 * L) {
     const f2 = inRange(c + 1, c + frames(0.15)).pop();
     dir = f2 != null ? Math.sign(P(f2, H.w).x - P(c, H.w).x) || 1 : 1;
     warnings.push('Serving direction was hard to tell (little forward movement), so “in front” may be reversed.');
@@ -228,16 +253,9 @@ export function analyze(raw, opts) {
     'Rhythm', `${side ? '' : 'Rough guide only from this view: the arm turns towards and away from the camera. '}Top turning speed vs contact: ${peaks.map(p => `${p.name} ${p.ms ?? '–'} ms`).join(', ')}. At ${Math.round(fps * slow)} fps, each frame is ${Math.round(dtMs)} ms.`);
   add('tempo', 'Trophy to contact', Math.round((c - t) * dtMs), 'ms', 'info', 'Shown for reference. Track it across serves for rhythm.', 'Rhythm', 'Time from the trophy position to contact.');
   // 9 Landing
-  let landFoot = null, landPos = NaN;
-  if (side && after.length >= 2) {
-    const lw = inRange(c + 1, Math.min(n - 1, l + frames(0.3)));
-    const first = side => {
-      const ys = lw.map(i => P(i, side.a).y), mx = Math.max(...ys);
-      const k = lw.findIndex(i => P(i, side.a).y >= mx - 0.05 * L);
-      return k < 0 ? 1e9 : lw[k];
-    };
-    const ft = first(T), fh = first(H);
-    landFoot = ft <= fh ? 'toss' : 'hit';
+  let landPos = NaN;
+  if (side && l >= 0) {
+    const landFoot = tdT >= 0 && (tdH < 0 || tdT <= tdH) ? 'toss' : 'hit';
     const lf = landFoot === 'toss' ? T : H;
     landPos = frontToe ? dir * (P(l, lf.a).x - frontToe.x) / LL[l] : NaN;
     add('land', 'Landing foot', landFoot === 'toss' ? `${R ? 'Left' : 'Right'} (front) foot` : `${R ? 'Right' : 'Left'} (back) foot`, '',
@@ -247,7 +265,7 @@ export function analyze(raw, opts) {
     add('landpos', 'Landing into the court', r(landPos, 2), '× torso',
       !Number.isFinite(landPos) ? 'na' : landPos > 0 ? 'good' : 'work',
       landPos > 0 ? 'Lands inside, ahead of the starting position.' : 'Lands behind the starting position. Drive forward into the court.',
-      'Finish', 'Landing foot ahead of the front toe at trophy.');
+      'Finish', 'Landing foot ahead of the front toe at trophy. Needs a still camera.');
   }
 
   const series = F.map((f, i) => f ? { i, knee: knee(i), wrist: (hip(i).y - P(i, H.w).y) / LL[i] } : null);

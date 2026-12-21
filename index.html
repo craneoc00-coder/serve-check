@@ -86,7 +86,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <button class="go" id="go" disabled>Analyse serve</button>
     <div class="prog"><i id="bar"></i></div>
     <div id="status">Page didn’t start. Open it from its https link, not from the downloaded file.</div>
-    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 9)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
+    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 10)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
     <div id="lostfile">The page reloaded. <label for="file">Choose the video again</label> to see the snapshots.</div>
     <p class="tip">Film on a tripod, not handheld. Tip: drag the video to just before the toss and tap “Set start here”, then just after landing for the end. Shorter clips analyse faster.</p>
   </div>
@@ -427,7 +427,7 @@ function render() {
   $('subline').textContent = work.length ? work[0].cue : 'Compare more serves to build this player’s baseline.';
   $('warns').innerHTML = res.warnings.map(w => `<div class="warn">${esc(w)}</div>`).join('');
   const P = res.phases, names = ['Trophy', 'Racket drop', 'Contact', 'Landing'], fs = [P.trophy, P.drop, P.contact, P.landing];
-  $('keys').innerHTML = names.map((nm, i) => `<button class="key" id="key${i}" data-f="${fs[i]}"><canvas></canvas><div><b>${nm}</b>${fmt(fs[i] / res.fpsS)}</div></button>`).join('');
+  $('keys').innerHTML = names.map((nm, i) => `<button class="key" id="key${i}" data-f="${fs[i]}"${fs[i] < 0 ? ' disabled' : ''}><canvas></canvas><div><b>${nm}</b>${fs[i] < 0 ? 'Not found in clip' : fmt(fs[i] / res.fpsS)}</div></button>`).join('');
   document.querySelectorAll('.key').forEach(b => b.onclick = () => { show(+b.dataset.f); $('stage').scrollIntoView({ behavior: 'smooth', block: 'center' }); });
   $('scrub').max = frames.length - 1;
   const lab = { good: 'Good', ok: 'Close', work: 'Work on', info: 'For reference', na: 'Not visible' };
@@ -445,7 +445,7 @@ function drawChart() {
   const path = (a, Y) => a.map((v, i) => v === null ? '' : `${(i && a[i - 1] !== null) ? 'L' : 'M'}${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join('');
   const P = res.phases, marks = [['Trophy', P.trophy], ['Drop', P.drop], ['Contact', P.contact], ['Land', P.landing]];
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
-  svg.innerHTML = marks.map(([t, f], k) => `<line x1="${X(f)}" x2="${X(f)}" y1="${pad - 6}" y2="${H - pad}" stroke="currentColor" stroke-opacity=".25" stroke-dasharray="3 4"/><text x="${X(f)}" y="${k % 2 ? 26 : 12}" font-size="12" text-anchor="middle" fill="currentColor" opacity=".7">${t}</text>`).join('')
+  svg.innerHTML = marks.filter(([, f]) => f >= 0).map(([t, f], k) => `<line x1="${X(f)}" x2="${X(f)}" y1="${pad - 6}" y2="${H - pad}" stroke="currentColor" stroke-opacity=".25" stroke-dasharray="3 4"/><text x="${X(f)}" y="${k % 2 ? 26 : 12}" font-size="12" text-anchor="middle" fill="currentColor" opacity=".7">${t}</text>`).join('')
     + `<path d="${path(kn, Yk)}" fill="none" stroke="var(--court)" stroke-width="2.5"/><path d="${path(wr, Yw)}" fill="none" stroke="#c0a200" stroke-width="2.5"/>`
     + `<text x="${pad}" y="${H - 8}" font-size="12" fill="currentColor" opacity=".6">0 s</text><text x="${W - pad}" y="${H - 8}" font-size="12" text-anchor="end" fill="currentColor" opacity=".6">${fmt((n - 1) / res.fpsS)}</text>`;
   svg.style.color = getComputedStyle(document.body).color;
