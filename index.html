@@ -58,7 +58,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 <main class="wrap">
 <section class="stagebox">
   <div class="stage" id="stage">
-    <video id="vid" playsinline muted controls preload="auto"></video>
+    <video id="vid" crossorigin="anonymous" playsinline muted controls preload="auto"></video>
     <canvas id="ov"></canvas>
     <div class="empty" id="empty"><div>
       <h2 style="font-size:28px;color:#fff">Start with one serve</h2>
@@ -86,7 +86,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <button class="go" id="go" disabled>Analyse serve</button>
     <div class="prog"><i id="bar"></i></div>
     <div id="status">Page didn’t start. Open it from its https link, not from the downloaded file.</div>
-    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 7)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
+    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 8)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
     <div id="lostfile">The page reloaded. <label for="file">Choose the video again</label> to see the snapshots.</div>
     <p class="tip">Film on a tripod, not handheld. Tip: drag the video to just before the toss and tap “Set start here”, then just after landing for the end. Shorter clips analyse faster.</p>
   </div>
@@ -199,9 +199,11 @@ const fmt = t => (Math.round(t * 100) / 100).toFixed(2) + ' s';
 const dlog = m => { const el = $('diaglog'); if (el) el.textContent += `${(performance.now() / 1000).toFixed(1)}s  ${m}\n`; };
 dlog(`page started · ${navigator.userAgent.replace(/^Mozilla\/5.0 /, '').slice(0, 90)}`);
 $('diagcopy').onclick = async () => { try { await navigator.clipboard.writeText($('diaglog').textContent); $('diagcopy').textContent = 'Copied'; } catch (e) { $('diagcopy').textContent = 'Copy blocked: take a screenshot'; } };
-document.querySelectorAll('label[for=file]').forEach(l => l.addEventListener('click', () => dlog('video picker opened')));
+let curFile = null;
+document.querySelectorAll('label[for=file]').forEach(l => l.addEventListener('click', () => { $('file').value = ''; dlog('video picker opened'); }));
 let watchdog = 0;
-['loadstart', 'loadedmetadata', 'loadeddata', 'canplay', 'stalled', 'suspend', 'abort', 'emptied'].forEach(ev => vid.addEventListener(ev, () => dlog(`video: ${ev}${ev === 'loadedmetadata' ? ` ${vid.videoWidth}×${vid.videoHeight}, ${vid.duration?.toFixed?.(2)} s` : ''}`)));
+const seenEv = new Set();
+['loadstart', 'loadedmetadata', 'loadeddata', 'canplay', 'stalled', 'suspend', 'abort', 'emptied'].forEach(ev => vid.addEventListener(ev, () => { if (ev === 'emptied' || ev === 'loadstart') seenEv.clear(); if (seenEv.has(ev)) return; seenEv.add(ev); dlog(`video: ${ev}${ev === 'loadedmetadata' ? ` ${vid.videoWidth}×${vid.videoHeight}, ${vid.duration?.toFixed?.(2)} s` : ''}`); }));
 $('file').addEventListener('input', () => dlog('picker: input event'));
 $('file').addEventListener('cancel', () => dlog('picker: cancelled'));
 $('file').addEventListener('change', e => {
@@ -210,10 +212,10 @@ $('file').addEventListener('change', e => {
   if (!f) { status('No video came back from the picker. Try choosing it from the Files app instead of Photos.'); return; }
   if (vid.src) URL.revokeObjectURL(vid.src);
   res = null; $('report').style.display = 'none';
+  curFile = f; vid.crossOrigin = 'anonymous';
   vid.src = URL.createObjectURL(f); vid.load();
   $('empty').style.display = 'none'; $('lostfile').style.display = 'none';
   status(`Loading ${f.name} (${(f.size / 1e6).toFixed(0)} MB)…`);
-  e.target.value = ''; // so choosing the same video again still works
   clearTimeout(watchdog);
   watchdog = setTimeout(() => { if (!metaDone) { dlog('video: no metadata after 8 s'); status('The video hasn’t opened after 8 seconds. Open “Diagnostics” below and send a screenshot to Claude.'); $('diag').open = true; } }, 8000);
 });
@@ -286,9 +288,11 @@ async function scan(model, fps, n, W, H, t0, src, label) {
   for (let i = 0; i < n && busy; i++) {
     await seek(A + i / fps);
     tsBase += 34;
-    let input = vid;
-    if (src === 'canvas') { grab.width = W; grab.height = H; gctx.drawImage(vid, 0, 0, W, H); input = grab; }
-    const r = model.detectForVideo(input, tsBase);
+    let input = vid, r;
+    try {
+      if (src === 'canvas') { grab.width = W; grab.height = H; gctx.drawImage(vid, 0, 0, W, H); input = grab; }
+      r = model.detectForVideo(input, tsBase);
+    } catch (e) { dlog(`${engine}/${src}: ${e.message || e}`); return { out, found, failed: true, err: String(e.message || e) }; }
     const p = pick(r.landmarks, W, H); out.push(p); if (p) found++;
     // If nothing at all is found early on, this engine or input isn't working on this phone: give up so the next one can try
     if (i === 14 && found === 0) return { out, found, failed: true };
@@ -297,25 +301,41 @@ async function scan(model, fps, n, W, H, t0, src, label) {
   return { out, found, failed: false };
 }
 
+// Load the picked file again into the player, asking the browser to treat it as readable
+async function reloadVideo() {
+  if (!curFile) return;
+  dlog('reloading the video as readable');
+  const t = vid.currentTime, a = A, b = B;
+  vid.crossOrigin = 'anonymous';
+  try { URL.revokeObjectURL(vid.src); } catch (e) {}
+  await new Promise(r => { vid.addEventListener('loadeddata', r, { once: true }); setTimeout(r, 6000); vid.src = URL.createObjectURL(curFile); vid.load(); });
+  A = a; B = b; updTrim(); vid.currentTime = t;
+}
+
 $('go').onclick = async () => {
   if (busy) { busy = false; return; }
   try { await vid.play(); vid.pause(); } catch (e) {}
   busy = true; $('go').textContent = 'Stop'; frames = []; res = null; $('report').style.display = 'none';
   try {
     const fps = +$('fps').value, n = Math.max(2, Math.floor((B - A) * fps)), W = vid.videoWidth, H = vid.videoHeight;
-    const tries = location.hash === '#cpu' ? [['CPU', 'canvas']] : [['GPU', 'canvas'], ['GPU', 'video'], ['CPU', 'canvas']];
-    let s = null, t0 = 0, used = '';
-    for (const [k, [eng, src]] of tries.entries()) {
+    const tries = location.hash === '#cpu' ? [['CPU', 'canvas']] : [['GPU', 'canvas'], ['GPU', 'video'], ['CPU', 'canvas'], ['CPU', 'video']];
+    let s = null, t0 = 0, used = '', reloaded = false, tried = new Set();
+    for (let k = 0; k < tries.length; k++) {
+      const [eng, src] = tries[k];
       const model = await getModel(eng);
-      if (used.startsWith(engine + '/' + src)) continue; // GPU failed to start and fell back to CPU already
+      if (tried.has(engine + '/' + src)) continue; // GPU failed to start and fell back to CPU already
+      tried.add(engine + '/' + src);
       lastHip = null; t0 = performance.now();
-      s = await scan(model, fps, n, W, H, t0, src, k ? 'Second try. ' : '');
+      s = await scan(model, fps, n, W, H, t0, src, k ? 'Trying another way. ' : '');
       used = `${engine}/${src}`;
+      dlog(`${used}: ${s.failed ? 'failed' : 'ok'}, person in ${s.found} frames`);
       if (!busy || !s.failed) break;
+      // The phone marked the video as unreadable: reload it once as readable and start the list again
+      if (s.err && /taint|cross-origin|insecure|security/i.test(s.err) && !reloaded) { reloaded = true; await reloadVideo(); tried.clear(); k = -1; }
     }
     if (!busy) { status('Stopped.'); return; }
     frames = s.out;
-    if (s.failed) { status(`The pose model found no person in this video on this phone (${used}). Try another clip, or tell Claude this message.`); return; }
+    if (s.failed) { status(s.err ? `This phone wouldn’t let the page read the video’s frames (${s.err}). Open “Diagnostics” below and send a screenshot to Claude.` : `The pose model found no person in this video on this phone (${used}). Try another clip, or tell Claude this message.`); $('diag').open = true; return; }
     res = analyze(frames, { fps, hand: $('hand').value, slow: +$('slow').value, view: $('view').value });
     if (res.error) { status(`${res.error} (Person seen in ${s.found} of ${n} frames, ${used}.)`); res = null; return; }
     res.A = A; res.fpsS = fps; bar(1);
