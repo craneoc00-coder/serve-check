@@ -86,7 +86,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <button class="go" id="go" disabled>Analyse serve</button>
     <div class="prog"><i id="bar"></i></div>
     <div id="status">Page didn’t start. Open it from its https link, not from the downloaded file.</div>
-    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 8)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
+    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 9)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
     <div id="lostfile">The page reloaded. <label for="file">Choose the video again</label> to see the snapshots.</div>
     <p class="tip">Film on a tripod, not handheld. Tip: drag the video to just before the toss and tap “Set start here”, then just after landing for the end. Shorter clips analyse faster.</p>
   </div>
@@ -180,6 +180,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 
 <script type="module">
 import { analyze, IDX, BONES } from './analyze.js';
+import { canDecode, decodeFrames } from './decode.js';
 {
 const $ = id => document.getElementById(id);
 addEventListener('error', e => { const s = $('status'); if (s) s.textContent = 'Error: ' + e.message; const d = document.getElementById('diaglog'); if (d) d.textContent += 'page error: ' + e.message + '\n'; });
@@ -199,21 +200,23 @@ const fmt = t => (Math.round(t * 100) / 100).toFixed(2) + ' s';
 const dlog = m => { const el = $('diaglog'); if (el) el.textContent += `${(performance.now() / 1000).toFixed(1)}s  ${m}\n`; };
 dlog(`page started · ${navigator.userAgent.replace(/^Mozilla\/5.0 /, '').slice(0, 90)}`);
 $('diagcopy').onclick = async () => { try { await navigator.clipboard.writeText($('diaglog').textContent); $('diagcopy').textContent = 'Copied'; } catch (e) { $('diagcopy').textContent = 'Copy blocked: take a screenshot'; } };
-let curFile = null;
+let curFile = null, curBuf = null;
 document.querySelectorAll('label[for=file]').forEach(l => l.addEventListener('click', () => { $('file').value = ''; dlog('video picker opened'); }));
 let watchdog = 0;
 const seenEv = new Set();
 ['loadstart', 'loadedmetadata', 'loadeddata', 'canplay', 'stalled', 'suspend', 'abort', 'emptied'].forEach(ev => vid.addEventListener(ev, () => { if (ev === 'emptied' || ev === 'loadstart') seenEv.clear(); if (seenEv.has(ev)) return; seenEv.add(ev); dlog(`video: ${ev}${ev === 'loadedmetadata' ? ` ${vid.videoWidth}×${vid.videoHeight}, ${vid.duration?.toFixed?.(2)} s` : ''}`); }));
 $('file').addEventListener('input', () => dlog('picker: input event'));
 $('file').addEventListener('cancel', () => dlog('picker: cancelled'));
-$('file').addEventListener('change', e => {
+$('file').addEventListener('change', async e => {
   const f = e.target.files[0];
   dlog(f ? `picker: got "${f.name}", ${f.type || 'no type'}, ${(f.size / 1e6).toFixed(1)} MB` : 'picker: no file returned');
   if (!f) { status('No video came back from the picker. Try choosing it from the Files app instead of Photos.'); return; }
   if (vid.src) URL.revokeObjectURL(vid.src);
   res = null; $('report').style.display = 'none';
-  curFile = f; vid.crossOrigin = 'anonymous';
-  vid.src = URL.createObjectURL(f); vid.load();
+  curFile = f; curBuf = null; vid.crossOrigin = 'anonymous';
+  // Copy the video into memory so the phone can't take the file away halfway through
+  if (f.size < 600e6) { try { status('Opening video…'); curBuf = await f.arrayBuffer(); dlog('copied into memory'); } catch (err) { dlog('could not copy into memory: ' + (err.message || err)); } }
+  vid.src = URL.createObjectURL(curBuf ? new Blob([curBuf], { type: f.type || 'video/mp4' }) : f); vid.load();
   $('empty').style.display = 'none'; $('lostfile').style.display = 'none';
   status(`Loading ${f.name} (${(f.size / 1e6).toFixed(0)} MB)…`);
   clearTimeout(watchdog);
@@ -284,6 +287,20 @@ function pick(poses, W, H) {
 // ---------- analyse ----------
 // Runs the pose model over the trimmed clip. Returns frames and how many had a person.
 async function scan(model, fps, n, W, H, t0, src, label) {
+  if (src === 'decode') {
+    const out = new Array(n).fill(null); let found = 0, done = 0, giveUp = false;
+    try {
+      await decodeFrames(curBuf, { start: A, end: B, fps, n, log: dlog, shouldStop: () => !busy || giveUp, onFrame: (cv, k) => {
+        tsBase += 34;
+        const r = model.detectForVideo(cv, tsBase);
+        const p = pick(r.landmarks, W, H); out[k] = p; if (p) found++; done++;
+        if (done === 15 && found === 0) giveUp = true;
+        if (done % 3 === 0) { const el = (performance.now() - t0) / 1000, left = el / done * (n - done); bar(0.5 + 0.5 * done / n); status(`${label}Checking frame ${done} of ${n}, about ${Math.ceil(left)} s left · person seen in ${found}`); }
+      } });
+    } catch (e) { dlog(`${engine}/decode: ${e.message || e}`); return { out, found, failed: true, err: String(e.message || e), decodeBroken: true }; }
+    if (giveUp || done < 5) return { out, found, failed: true };
+    return { out, found, failed: false };
+  }
   const out = []; let found = 0;
   for (let i = 0; i < n && busy; i++) {
     await seek(A + i / fps);
@@ -308,7 +325,7 @@ async function reloadVideo() {
   const t = vid.currentTime, a = A, b = B;
   vid.crossOrigin = 'anonymous';
   try { URL.revokeObjectURL(vid.src); } catch (e) {}
-  await new Promise(r => { vid.addEventListener('loadeddata', r, { once: true }); setTimeout(r, 6000); vid.src = URL.createObjectURL(curFile); vid.load(); });
+  await new Promise(r => { vid.addEventListener('loadeddata', r, { once: true }); setTimeout(r, 6000); vid.src = URL.createObjectURL(curBuf ? new Blob([curBuf], { type: curFile.type || 'video/mp4' }) : curFile); vid.load(); });
   A = a; B = b; updTrim(); vid.currentTime = t;
 }
 
@@ -318,17 +335,21 @@ $('go').onclick = async () => {
   busy = true; $('go').textContent = 'Stop'; frames = []; res = null; $('report').style.display = 'none';
   try {
     const fps = +$('fps').value, n = Math.max(2, Math.floor((B - A) * fps)), W = vid.videoWidth, H = vid.videoHeight;
-    const tries = location.hash === '#cpu' ? [['CPU', 'canvas']] : [['GPU', 'canvas'], ['GPU', 'video'], ['CPU', 'canvas'], ['CPU', 'video']];
+    const dec = canDecode() && curBuf ? [['GPU', 'decode'], ['CPU', 'decode']] : [];
+    if (!dec.length) dlog(canDecode() ? 'reading frames by jumping (video not in memory)' : 'this browser has no video decoder access; reading frames by jumping');
+    const tries = location.hash === '#cpu' ? [['CPU', 'decode'], ['CPU', 'canvas']] : [...dec, ['GPU', 'canvas'], ['GPU', 'video'], ['CPU', 'canvas'], ['CPU', 'video']];
+    let decodeBroken = false;
     let s = null, t0 = 0, used = '', reloaded = false, tried = new Set();
     for (let k = 0; k < tries.length; k++) {
       const [eng, src] = tries[k];
       const model = await getModel(eng);
-      if (tried.has(engine + '/' + src)) continue; // GPU failed to start and fell back to CPU already
+      if (tried.has(engine + '/' + src) || (src === 'decode' && (decodeBroken || !curBuf))) continue; // already tried, or this phone can't decode
       tried.add(engine + '/' + src);
       lastHip = null; t0 = performance.now();
       s = await scan(model, fps, n, W, H, t0, src, k ? 'Trying another way. ' : '');
       used = `${engine}/${src}`;
       dlog(`${used}: ${s.failed ? 'failed' : 'ok'}, person in ${s.found} frames`);
+      if (s.decodeBroken && !/detect|Calculator|WebGL|texImage/i.test(s.err || '')) decodeBroken = true;
       if (!busy || !s.failed) break;
       // The phone marked the video as unreadable: reload it once as readable and start the list again
       if (s.err && /taint|cross-origin|insecure|security/i.test(s.err) && !reloaded) { reloaded = true; await reloadVideo(); tried.clear(); k = -1; }
