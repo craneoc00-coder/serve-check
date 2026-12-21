@@ -52,7 +52,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 </style>
 <header class="top"><div class="wrap">
   <h1>Serve <b>check</b></h1>
-  <p>Open a side-on video of one serve. Your phone tracks the body and checks the key positions. Nothing is uploaded.</p>
+  <p>Open a video of one serve, filmed from the side, behind or front. Your phone tracks the body and checks the key positions. Nothing is uploaded.</p>
 </div></header>
 
 <main class="wrap">
@@ -71,6 +71,9 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <div class="row">
       <label class="f">Hitting hand<select id="hand"><option value="R">Right-handed</option><option value="L">Left-handed</option></select></label>
       <label class="f">Frames per second to check<select id="fps"><option value="30">30 (fast)</option><option value="60">60 (more detail)</option></select></label>
+    </div>
+    <div class="row">
+      <label class="f">Camera view<select id="view"><option value="side">Side-on (from the side fence)</option><option value="back">From behind the server</option><option value="front">From the front (other end)</option></select></label>
     </div>
     <div class="row">
       <label class="f">Slow-motion clip?<select id="slow"><option value="1">No, real speed</option><option value="4">Yes, 4× slow (120 fps)</option><option value="8">Yes, 8× slow (240 fps)</option></select></label>
@@ -184,7 +187,7 @@ const WASM = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
 const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
 const vid = $('vid'), ov = $('ov'), ctx = ov.getContext('2d');
 const grab = document.createElement('canvas'), gctx = grab.getContext('2d', { willReadFrequently: true });
-let lm = null, frames = [], res = null, A = 0, B = 0, tsBase = 0, busy = false, cur = -1;
+let frames = [], res = null, A = 0, B = 0, tsBase = 0, busy = false, cur = -1;
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const status = t => { $('status').textContent = t; };
 const bar = f => { $('bar').style.width = (f * 100).toFixed(1) + '%'; };
@@ -217,23 +220,28 @@ $('setA').onclick = () => { A = Math.min(vid.currentTime, B - 0.3); updTrim(); }
 $('setB').onclick = () => { B = Math.max(vid.currentTime, A + 0.3); updTrim(); };
 
 // ---------- model ----------
-async function getModel() {
-  if (lm) return lm;
-  status('Loading the pose model (9 MB, first time only)…');
-  const r = await fetch(MODEL_URL);
-  if (!r.ok) throw new Error('Model download failed');
-  const total = +r.headers.get('Content-Length') || 9398198, rd = r.body.getReader(), parts = []; let got = 0;
-  for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); got += value.length; bar(got / total * 0.5); status(`Loading the pose model… ${(got / 1e6).toFixed(1)} of ${(total / 1e6).toFixed(1)} MB`); }
-  const buf = new Uint8Array(got); let o = 0; for (const p of parts) { buf.set(p, o); o += p.length; }
-  let PoseLandmarker;
-  try { ({ PoseLandmarker } = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs')); }
-  catch (e) { throw new Error('Could not download the pose library. Check your internet connection and try again'); }
+let modelBuf = null, PL = null, engine = '';
+const engines = {};
+async function getModel(want) {
+  if (engines[want]) { engine = want; return engines[want]; }
+  if (!modelBuf) {
+    status('Loading the pose model (9 MB, first time only)…');
+    const r = await fetch(MODEL_URL);
+    if (!r.ok) throw new Error('Model download failed');
+    const total = +r.headers.get('Content-Length') || 9398198, rd = r.body.getReader(), parts = []; let got = 0;
+    for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); got += value.length; bar(got / total * 0.5); status(`Loading the pose model… ${(got / 1e6).toFixed(1)} of ${(total / 1e6).toFixed(1)} MB`); }
+    modelBuf = new Uint8Array(got); let o = 0; for (const p of parts) { modelBuf.set(p, o); o += p.length; }
+  }
+  if (!PL) {
+    try { ({ PoseLandmarker: PL } = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs')); }
+    catch (e) { throw new Error('Could not download the pose library. Check your internet connection and try again'); }
+  }
   const fileset = { wasmLoaderPath: WASM + '/vision_wasm_internal.js', wasmBinaryPath: WASM + '/vision_wasm_internal.wasm' };
-  status('Starting the pose model…');
-  const opt = d => ({ baseOptions: { modelAssetBuffer: buf, delegate: d }, runningMode: 'VIDEO', numPoses: 3, minPoseDetectionConfidence: 0.4, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4 });
-  try { if (location.hash === '#cpu') throw 0; lm = await PoseLandmarker.createFromOptions(fileset, opt('GPU')); }
-  catch (e) { lm = await PoseLandmarker.createFromOptions(fileset, opt('CPU')); }
-  return lm;
+  status(`Starting the pose model (${want === 'GPU' ? 'graphics chip' : 'processor'})…`);
+  const opt = d => ({ baseOptions: { modelAssetBuffer: modelBuf, delegate: d }, runningMode: 'VIDEO', numPoses: 3, minPoseDetectionConfidence: 0.4, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4 });
+  try { engines[want] = await PL.createFromOptions(fileset, opt(want)); engine = want; }
+  catch (e) { if (want === 'CPU') throw e; engines.CPU = engines.CPU || await PL.createFromOptions(fileset, opt('CPU')); engine = 'CPU'; return engines.CPU; }
+  return engines[want];
 }
 
 // ---------- seeking ----------
@@ -257,26 +265,46 @@ function pick(poses, W, H) {
 }
 
 // ---------- analyse ----------
+// Runs the pose model over the trimmed clip. Returns frames and how many had a person.
+async function scan(model, fps, n, W, H, t0, src, label) {
+  const out = []; let found = 0;
+  for (let i = 0; i < n && busy; i++) {
+    await seek(A + i / fps);
+    tsBase += 34;
+    let input = vid;
+    if (src === 'canvas') { grab.width = W; grab.height = H; gctx.drawImage(vid, 0, 0, W, H); input = grab; }
+    const r = model.detectForVideo(input, tsBase);
+    const p = pick(r.landmarks, W, H); out.push(p); if (p) found++;
+    // If nothing at all is found early on, this engine or input isn't working on this phone: give up so the next one can try
+    if (i === 14 && found === 0) return { out, found, failed: true };
+    if (i % 3 === 0) { const el = (performance.now() - t0) / 1000, left = el / (i + 1) * (n - i - 1); bar(0.5 + 0.5 * (i + 1) / n); status(`${label}Checking frame ${i + 1} of ${n}, about ${Math.ceil(left)} s left · person seen in ${found}`); drawPose(p); }
+  }
+  return { out, found, failed: false };
+}
+
 $('go').onclick = async () => {
   if (busy) { busy = false; return; }
   try { await vid.play(); vid.pause(); } catch (e) {}
-  busy = true; $('go').textContent = 'Stop'; frames = []; res = null; lastHip = null; $('report').style.display = 'none';
+  busy = true; $('go').textContent = 'Stop'; frames = []; res = null; $('report').style.display = 'none';
   try {
-    const model = await getModel();
-    const fps = +$('fps').value, n = Math.max(2, Math.floor((B - A) * fps)), W = vid.videoWidth, H = vid.videoHeight, t0 = performance.now();
-    for (let i = 0; i < n && busy; i++) {
-      await seek(A + i / fps);
-      tsBase += 34;
-      grab.width = W; grab.height = H; gctx.drawImage(vid, 0, 0, W, H);
-      const r = model.detectForVideo(grab, tsBase);
-      frames.push(pick(r.landmarks, W, H));
-      if (i % 3 === 0) { const el = (performance.now() - t0) / 1000, left = el / (i + 1) * (n - i - 1); bar(0.5 + 0.5 * (i + 1) / n); status(`Checking frame ${i + 1} of ${n}, about ${Math.ceil(left)} s left`); drawPose(frames[i]); }
+    const fps = +$('fps').value, n = Math.max(2, Math.floor((B - A) * fps)), W = vid.videoWidth, H = vid.videoHeight;
+    const tries = location.hash === '#cpu' ? [['CPU', 'canvas']] : [['GPU', 'canvas'], ['GPU', 'video'], ['CPU', 'canvas']];
+    let s = null, t0 = 0, used = '';
+    for (const [k, [eng, src]] of tries.entries()) {
+      const model = await getModel(eng);
+      if (used.startsWith(engine + '/' + src)) continue; // GPU failed to start and fell back to CPU already
+      lastHip = null; t0 = performance.now();
+      s = await scan(model, fps, n, W, H, t0, src, k ? 'Second try. ' : '');
+      used = `${engine}/${src}`;
+      if (!busy || !s.failed) break;
     }
     if (!busy) { status('Stopped.'); return; }
-    res = analyze(frames, { fps, hand: $('hand').value, slow: +$('slow').value });
-    if (res.error) { status(res.error); res = null; return; }
+    frames = s.out;
+    if (s.failed) { status(`The pose model found no person in this video on this phone (${used}). Try another clip, or tell Claude this message.`); return; }
+    res = analyze(frames, { fps, hand: $('hand').value, slow: +$('slow').value, view: $('view').value });
+    if (res.error) { status(`${res.error} (Person seen in ${s.found} of ${n} frames, ${used}.)`); res = null; return; }
     res.A = A; res.fpsS = fps; bar(1);
-    status(`Done: ${n} frames in ${Math.round((performance.now() - t0) / 1000)} s.`);
+    status(`Done: ${n} frames in ${Math.round((performance.now() - t0) / 1000)} s · person seen in ${s.found} · ${used}`);
     render(); try { sessionStorage.setItem('serveLast', JSON.stringify({ res, frames, W, H, name: $('file').files[0]?.name })); } catch (e) {}
   } catch (e) { console.log(e); status('Something went wrong: ' + (e.message || e) + '. Try the 30 fps setting or a shorter trim.'); }
   finally { busy = false; $('go').textContent = 'Analyse serve'; }
@@ -349,6 +377,7 @@ function render() {
   const lab = { good: 'Good', ok: 'Close', work: 'Work on', info: 'For reference', na: 'Not visible' };
   $('metrics').innerHTML = M.map(m => `<div class="m ${m.status}"><small>${esc(m.group)}</small><h3 style="font-size:20px;margin-top:2px">${esc(m.label)}</h3><div class="v">${m.value === null ? '–' : esc(m.value)}<em>${esc(m.unit)}</em></div><span class="st">${lab[m.status]}</span><p>${esc(m.cue)}</p><details><summary>How it’s measured</summary>${esc(m.info)}</details></div>`).join('');
   drawChart(); drawKeys(); baseline();
+  $('save').disabled = false; $('save').textContent = 'Save to player baseline'; $('basemsg').textContent = '';
 }
 const chartRO = new ResizeObserver(() => res && drawChart()); chartRO.observe($('chart'));
 function drawChart() {
@@ -373,24 +402,24 @@ vid.addEventListener('seeked', () => { if (res && !busy) { const i = Math.round(
 const KEY = 'serveBaseline.v1';
 const loadB = () => { try { return JSON.parse(localStorage.getItem(KEY) || '[]'); } catch (e) { return []; } };
 function baseline() {
-  const name = $('player').value.trim(), all = loadB().filter(r => !name || r.player === name);
+  const name = $('player').value.trim(), all = loadB().filter(r => (!name || r.player === name) && (r.view || 'side') === $('view').value);
   if (!all.length || !res) { $('baseout').innerHTML = ''; return; }
   const keys = res.metrics.filter(m => typeof m.value === 'number');
   const med = k => { const v = all.map(r => r.values[k]).filter(Number.isFinite).sort((a, b) => a - b); return v.length ? v[v.length >> 1] : null; };
   const rng = k => { const v = all.map(r => r.values[k]).filter(Number.isFinite); return v.length > 1 ? `${Math.min(...v)} to ${Math.max(...v)}` : ''; };
-  $('baseout').innerHTML = `<p class="tip">${all.length} saved serve${all.length > 1 ? 's' : ''}${name ? ' for ' + esc(name) : ''}. The baseline is the median. Kept on this phone only.</p><table class="stack"><thead><tr><th>Check</th><th>This serve</th><th>Baseline</th><th>Range</th></tr></thead><tbody>${keys.map(m => `<tr><td>${esc(m.label)}</td><td>${esc(m.value)} ${esc(m.unit)}</td><td>${med(m.key) ?? '–'}</td><td>${rng(m.key)}</td></tr>`).join('')}</tbody></table>`;
+  $('baseout').innerHTML = `<p class="tip">${all.length} saved serve${all.length > 1 ? 's' : ''}${name ? ' for ' + esc(name) : ''} from this camera view. The baseline is the median. Kept on this phone only.</p><table class="stack"><thead><tr><th>Check</th><th>This serve</th><th>Baseline</th><th>Range</th></tr></thead><tbody>${keys.map(m => `<tr><td>${esc(m.label)}</td><td>${esc(m.value)} ${esc(m.unit)}</td><td>${med(m.key) ?? '–'}</td><td>${rng(m.key)}</td></tr>`).join('')}</tbody></table>`;
 }
 $('player').addEventListener('input', baseline);
 $('save').onclick = () => {
-  if (!res) return;
+  if (!res || $('save').disabled) return;
   const values = {}; res.metrics.forEach(m => { if (typeof m.value === 'number') values[m.key] = m.value; });
-  const all = loadB(); all.push({ player: $('player').value.trim() || 'Unnamed', notes: $('notes').value, hand: $('hand').value, date: new Date().toLocaleDateString(), values });
-  try { localStorage.setItem(KEY, JSON.stringify(all)); $('basemsg').textContent = 'Saved on this phone.'; } catch (e) { $('basemsg').textContent = 'This browser won’t save. Use “Copy results” instead.'; }
+  const all = loadB(); all.push({ player: $('player').value.trim() || 'Unnamed', notes: $('notes').value, hand: $('hand').value, view: $('view').value, date: new Date().toLocaleDateString(), values });
+  try { localStorage.setItem(KEY, JSON.stringify(all)); $('basemsg').textContent = 'Saved on this phone.'; $('save').disabled = true; $('save').textContent = 'Saved'; } catch (e) { $('basemsg').textContent = 'This browser won’t save. Use “Copy results” instead.'; }
   baseline();
 };
 $('copy').onclick = async () => {
   if (!res) return;
-  const out = { player: $('player').value, notes: $('notes').value, hand: $('hand').value, fps: res.fpsS, slow: res.slow, phases: res.phases, metrics: res.metrics.map(({ key, label, value, unit, status }) => ({ key, label, value, unit, status })), warnings: res.warnings, peaks: res.peaks };
+  const out = { player: $('player').value, notes: $('notes').value, hand: $('hand').value, view: $('view').value, fps: res.fpsS, slow: res.slow, phases: res.phases, metrics: res.metrics.map(({ key, label, value, unit, status }) => ({ key, label, value, unit, status })), warnings: res.warnings, peaks: res.peaks };
   try { await navigator.clipboard.writeText(JSON.stringify(out, null, 1)); $('basemsg').textContent = 'Copied. Paste it into the chat with Claude.'; } catch (e) { $('basemsg').textContent = 'Copy was blocked by the browser.'; }
 };
 
@@ -399,6 +428,6 @@ status('Choose a video to begin.');
 try { const s = JSON.parse(sessionStorage.getItem('serveLast') || 'null'); if (s && s.res) { res = s.res; frames = s.frames; render(); $('lostfile').style.display = 'block'; status('Previous result restored.'); } } catch (e) {}
 }
 </script>
-<script type="module">const h=self.claude?.hot,$=i=>document.getElementById(i),v=e=>/checkbox|radio/.test(e.type)?e.checked:e.value,was={},t={},L=new Promise(r=>addEventListener('DOMContentLoaded',r)).then(()=>document.querySelectorAll('#hand,#fps,#slow,#player,#notes').forEach(e=>{if(/^[cr]|-o/.test(e.type)||!/[^a-z](file|select-m.*|pass(wd|words?|code|phrase|port)?|pwd|[a-z]*(secret|token)|(api|private)[\W_]*keys?|cc(n.*)?|(credit|debit)?card(n.*)?|cv[vc]|security[\W_]*(code|num.*)|ssn|iban|pin(code)?|t?otp|(account|routing)[\W_]*n(um(ber)?|o)|one-time)[^a-z]/i.test(['',e.type,e.id,e.name,e.autocomplete,e.ariaLabel,e.placeholder,e.labels?.[0]?.textContent,''].join().replace(/[A-Z]+/g,c=>' '+c)))was[e.id]=v(e)}));let n=0;for(const x of['keydown','pointerdown'])addEventListener(x,e=>e.isTrusted&&(n=0),true);addEventListener('input',e=>{t[e.target.id]=1;h?.snapshot(()=>({_:Object.keys(t).filter(i=>i in was&&$(i)).map(i=>[i,was[i],v($(i))]),n:n+1}))},true);h?.ready(async d=>{await L;if((n=d.n|0)<9)d._?.forEach(([i,a,b])=>{const e=$(i),c=e&&v(e);if(e&&was[i]===a&&c!==b)if(b===!!b)e.click();else if(e.value=b,e.value!==b)e.value=c;else for(const x of['input','change'])e.dispatchEvent(new Event(x,{bubbles:true}))})})</script>
+<script type="module">const h=self.claude?.hot,$=i=>document.getElementById(i),v=e=>/checkbox|radio/.test(e.type)?e.checked:e.value,was={},t={},L=new Promise(r=>addEventListener('DOMContentLoaded',r)).then(()=>document.querySelectorAll('#hand,#fps,#slow,#view,#player,#notes').forEach(e=>{if(/^[cr]|-o/.test(e.type)||!/[^a-z](file|select-m.*|pass(wd|words?|code|phrase|port)?|pwd|[a-z]*(secret|token)|(api|private)[\W_]*keys?|cc(n.*)?|(credit|debit)?card(n.*)?|cv[vc]|security[\W_]*(code|num.*)|ssn|iban|pin(code)?|t?otp|(account|routing)[\W_]*n(um(ber)?|o)|one-time)[^a-z]/i.test(['',e.type,e.id,e.name,e.autocomplete,e.ariaLabel,e.placeholder,e.labels?.[0]?.textContent,''].join().replace(/[A-Z]+/g,c=>' '+c)))was[e.id]=v(e)}));let n=0;for(const x of['keydown','pointerdown'])addEventListener(x,e=>e.isTrusted&&(n=0),true);addEventListener('input',e=>{t[e.target.id]=1;h?.snapshot(()=>({_:Object.keys(t).filter(i=>i in was&&$(i)).map(i=>[i,was[i],v($(i))]),n:n+1}))},true);h?.ready(async d=>{await L;if((n=d.n|0)<9)d._?.forEach(([i,a,b])=>{const e=$(i),c=e&&v(e);if(e&&was[i]===a&&c!==b)if(b===!!b)e.click();else if(e.value=b,e.value!==b)e.value=c;else for(const x of['input','change'])e.dispatchEvent(new Event(x,{bubbles:true}))})})</script>
 </body>
 </html>
