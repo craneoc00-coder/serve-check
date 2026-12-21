@@ -86,7 +86,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <button class="go" id="go" disabled>Analyse serve</button>
     <div class="prog"><i id="bar"></i></div>
     <div id="status">Page didn’t start. Open it from its https link, not from the downloaded file.</div>
-    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 10)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
+    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 11)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
     <div id="lostfile">The page reloaded. <label for="file">Choose the video again</label> to see the snapshots.</div>
     <p class="tip">Film on a tripod, not handheld. Tip: drag the video to just before the toss and tap “Set start here”, then just after landing for the end. Shorter clips analyse faster.</p>
   </div>
@@ -200,7 +200,10 @@ const fmt = t => (Math.round(t * 100) / 100).toFixed(2) + ' s';
 const dlog = m => { const el = $('diaglog'); if (el) el.textContent += `${(performance.now() / 1000).toFixed(1)}s  ${m}\n`; };
 dlog(`page started · ${navigator.userAgent.replace(/^Mozilla\/5.0 /, '').slice(0, 90)}`);
 $('diagcopy').onclick = async () => { try { await navigator.clipboard.writeText($('diaglog').textContent); $('diagcopy').textContent = 'Copied'; } catch (e) { $('diagcopy').textContent = 'Copy blocked: take a screenshot'; } };
-let curFile = null, curBuf = null;
+let curFile = null, curBuf = null, thumbs = [], thumbPending = 0;
+// Small copies of each analysed frame, so snapshots and the scrubber show exactly the frame the skeleton came from
+const tcv = document.createElement('canvas'), tctx = tcv.getContext('2d');
+const getThumb = async i => { try { return thumbs[i] ? await createImageBitmap(thumbs[i]) : null; } catch (e) { return null; } };
 document.querySelectorAll('label[for=file]').forEach(l => l.addEventListener('click', () => { $('file').value = ''; dlog('video picker opened'); }));
 let watchdog = 0;
 const seenEv = new Set();
@@ -294,6 +297,8 @@ async function scan(model, fps, n, W, H, t0, src, label) {
         tsBase += 34;
         const r = model.detectForVideo(cv, tsBase);
         const p = pick(r.landmarks, W, H); out[k] = p; if (p) found++; done++;
+        const ts = Math.min(1, 540 / Math.max(cv.width, cv.height)); tcv.width = Math.round(cv.width * ts); tcv.height = Math.round(cv.height * ts);
+        tctx.drawImage(cv, 0, 0, tcv.width, tcv.height); thumbPending++; tcv.toBlob(b => { thumbs[k] = b; thumbPending--; }, 'image/jpeg', 0.75);
         if (done === 15 && found === 0) giveUp = true;
         if (done % 3 === 0) { const el = (performance.now() - t0) / 1000, left = el / done * (n - done); bar(0.5 + 0.5 * done / n); status(`${label}Checking frame ${done} of ${n}, about ${Math.ceil(left)} s left · person seen in ${found}`); }
       } });
@@ -332,7 +337,7 @@ async function reloadVideo() {
 $('go').onclick = async () => {
   if (busy) { busy = false; return; }
   try { await vid.play(); vid.pause(); } catch (e) {}
-  busy = true; $('go').textContent = 'Stop'; frames = []; res = null; $('report').style.display = 'none';
+  busy = true; $('go').textContent = 'Stop'; frames = []; thumbs = []; res = null; $('report').style.display = 'none';
   try {
     const fps = +$('fps').value, n = Math.max(2, Math.floor((B - A) * fps)), W = vid.videoWidth, H = vid.videoHeight;
     const dec = canDecode() && curBuf ? [['GPU', 'decode'], ['CPU', 'decode']] : [];
@@ -356,6 +361,7 @@ $('go').onclick = async () => {
     }
     if (!busy) { status('Stopped.'); return; }
     frames = s.out;
+    for (let w = 0; thumbPending > 0 && w < 150; w++) await new Promise(r => setTimeout(r, 20)); // let the last snapshots finish saving
     if (s.failed) { status(s.err ? `This phone wouldn’t let the page read the video’s frames (${s.err}). Open “Diagnostics” below and send a screenshot to Claude.` : `The pose model found no person in this video on this phone (${used}). Try another clip, or tell Claude this message.`); $('diag').open = true; return; }
     res = analyze(frames, { fps, hand: $('hand').value, slow: +$('slow').value, view: $('view').value });
     if (res.error) { status(`${res.error} (Person seen in ${s.found} of ${n} frames, ${used}.)`); res = null; return; }
@@ -382,36 +388,41 @@ function skel(c, p, sx = 1, sy = 1, ox = 0, oy = 0, lw = 4) {
   c.fillStyle = '#d9f24a';
   for (const k of [0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]) if (p[k].v >= 0.25) { c.beginPath(); c.arc(X(p[k]), Y(p[k]), lw * 0.9, 0, 7); c.fill(); }
 }
-function drawPose(p) {
+function drawPose(p, img) {
   if (ov.width !== vid.videoWidth) sizeOv();
   ctx.clearRect(0, 0, ov.width, ov.height);
   // canvas is stretched over a contain-fit video; map video px into the canvas box
   const bw = ov.clientWidth, bh = ov.clientHeight, s = Math.min(bw / vid.videoWidth, bh / vid.videoHeight);
   ov.width = bw * devicePixelRatio; ov.height = bh * devicePixelRatio;
   const k = s * devicePixelRatio, ox = (bw - vid.videoWidth * s) / 2 * devicePixelRatio, oy = (bh - vid.videoHeight * s) / 2 * devicePixelRatio;
+  if (img) ctx.drawImage(img, ox, oy, vid.videoWidth * k, vid.videoHeight * k);
   skel(ctx, p, k, k, ox, oy, 3 * devicePixelRatio);
 }
 async function show(i) {
   if (!res || !frames.length) return;
   i = Math.max(0, Math.min(frames.length - 1, i)); cur = i;
   $('scrub').value = i; $('scrubt').textContent = `${fmt(i / res.fpsS)}`;
+  const img = await getThumb(i);
+  if (cur !== i) return;
+  if (img) { drawPose(frames[i], img); return; }
   if (vid.src) { await seek(res.A + i / res.fpsS); if (cur !== i) return; }
   drawPose(frames[i]);
 }
 async function drawKeys() {
-  if (!vid.src) return;
+  if (!vid.src && !thumbs.length) return;
   const P = res.phases, list = [['Trophy', P.trophy], ['Racket drop', P.drop], ['Contact', P.contact], ['Landing', P.landing]];
   for (const [i, [, f]] of list.entries()) {
     const cv = document.querySelector(`#key${i} canvas`); if (!cv || f < 0) continue;
-    await seek(res.A + f / res.fpsS);
-    const p = frames[f], W = vid.videoWidth, H = vid.videoHeight;
+    const img = await getThumb(f);
+    if (!img) { if (!vid.src) continue; await seek(res.A + f / res.fpsS); }
+    const src = img || vid, p = frames[f], W = vid.videoWidth, H = vid.videoHeight, q = img ? img.width / W : 1;
     // crop around the player
     let x0 = 0, x1 = W, y0 = 0, y1 = H;
     if (p) { const xs = p.filter(q => q.v > .25).map(q => q.x), ys = p.filter(q => q.v > .25).map(q => q.y); const pad = (Math.max(...ys) - Math.min(...ys)) * 0.25; x0 = Math.max(0, Math.min(...xs) - pad); x1 = Math.min(W, Math.max(...xs) + pad); y0 = Math.max(0, Math.min(...ys) - pad); y1 = Math.min(H, Math.max(...ys) + pad * .6); }
     cv.width = 360; cv.height = 480;
     const c = cv.getContext('2d'), s = Math.min(360 / (x1 - x0), 480 / (y1 - y0)), ox = (360 - (x1 - x0) * s) / 2, oy = (480 - (y1 - y0) * s) / 2;
     c.fillStyle = '#0a1626'; c.fillRect(0, 0, 360, 480);
-    c.drawImage(vid, x0, y0, x1 - x0, y1 - y0, ox, oy, (x1 - x0) * s, (y1 - y0) * s);
+    c.drawImage(src, x0 * q, y0 * q, (x1 - x0) * q, (y1 - y0) * q, ox, oy, (x1 - x0) * s, (y1 - y0) * s);
     skel(c, p, s, s, ox - x0 * s, oy - y0 * s, 3);
   }
   show(P.contact);

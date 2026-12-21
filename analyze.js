@@ -95,6 +95,7 @@ export function analyze(raw, opts) {
   const argBest = (idx, fn, better) => { let bi = -1, bv = NaN; for (const i of idx) { const v = fn(i); if (Number.isFinite(v) && (bi < 0 || better(v, bv))) { bi = i; bv = v; } } return bi; };
 
   const L = median(valid.map(i => dist(sho(i), hip(i))));
+  const LL0 = i => dist(sho(i), hip(i)) || L;
   if (!(L > 0)) return { error: 'Could not measure the body. Make sure the shoulders and hips are visible.' };
   // Body size around each frame, so a zooming camera doesn't change the numbers
   const tor = F.map((f, i) => f ? dist(sho(i), hip(i)) : NaN);
@@ -111,8 +112,12 @@ export function analyze(raw, opts) {
   const elbowT = i => ang(P(i, T.s), P(i, T.e), P(i, T.w));
 
   // Contact: hitting wrist at its highest point
-  // Contact: hitting hand at its highest above the shoulder, among frames where it is above the head
-  const c = argBest(valid, i => P(i, H.w).v > 0.3 && P(i, H.w).y < P(i, 'nose').y ? P(i, H.w).y - P(i, H.s).y : NaN, (a, b) => a < b);
+  // Contact, step 1: hitting hand at its highest above the shoulder, among frames where it is above the head
+  const c0 = argBest(valid, i => P(i, H.w).v > 0.3 && P(i, H.w).y < P(i, 'nose').y ? P(i, H.w).y - P(i, H.s).y : NaN, (a, b) => a < b);
+  // Step 2: the hand peaks a little before the racket meets the ball (the racket is still coming up behind it).
+  // Contact is when the body is most stretched (hip to hand) in the next ~60 ms.
+  const stretch = i => dist(P(i, H.h), P(i, H.w)) / LL0(i);
+  const c = c0 < 0 ? -1 : argBest(inRange(c0, c0 + frames(0.06)), stretch, (a, b) => a > b);
   if (c < 0) return { error: 'The hitting hand never clearly went above the head. Check the hand setting (right or left), and that the clip includes contact.' };
   if (n - 1 - c < Math.max(2, frames(0.08))) return { error: 'The clip seems to end at or before contact. Set the end of the trim after the player lands.' };
   if (c < Math.max(3, frames(0.2))) return { error: 'The clip seems to start at contact. Set the start of the trim before the toss.' };
@@ -142,11 +147,12 @@ export function analyze(raw, opts) {
   const lastValid = valid[valid.length - 1];
   const touchdown = side => {
     let top = Infinity;
+    const low = Math.max(...after.map(i => P(i, side.a).y)); // the ground: lowest the foot gets in this window
     for (let k = 0; k < after.length - 1; k++) {
       const i = after[k], j = after[k + 1], y = P(i, side.a).y;
       top = Math.min(top, y);
       const fell = (y - top) / LL[i], speed = (P(j, side.a).y - y) / LL[i] / (j - i) * fps * slow; // torso lengths per real second
-      if (fell >= 0.08 && speed < 0.5) return i;
+      if (fell >= 0.08 && speed < 0.5 && (low - y) / LL[i] < 0.06) return i;
     }
     return -1;
   };
@@ -248,8 +254,8 @@ export function analyze(raw, opts) {
   for (let k = 1; k < peaks.length && ordered; k++) if (peaks[k].i < peaks[k - 1].i) { ordered = false; firstBad = `${peaks[k].name} reaches top speed before the ${peaks[k - 1].name.toLowerCase()}`; }
   let gap = 0, tot = 0; for (let i = c - frames(0.15); i <= c + frames(0.05); i++) { if (i < 0 || i >= n) continue; tot++; if (!F[i]) gap++; }
   const blurred = tot && gap / tot > 0.25;
-  add('chain', 'Kinetic chain order', blurred ? 'Unclear' : ordered ? 'In order' : 'Out of order', '', blurred ? 'na' : !side ? 'info' : ordered ? 'good' : 'work',
-    blurred ? `The arm was too blurred to track in ${Math.round(100 * gap / tot)}% of frames around contact, so the timing can’t be trusted. Higher slow-motion or brighter light helps.` : ordered ? 'Legs, trunk, upper arm, then forearm reach top speed in sequence. Energy flows up the chain.' : `${firstBad || 'Sequence unclear'}. Start from the legs, then the body, and let the arm come last.`,
+  add('chain', 'Kinetic chain order (experimental)', blurred ? 'Unclear' : ordered ? 'In order' : 'Out of order', '', blurred ? 'na' : 'info',
+    blurred ? `The arm was too blurred to track in ${Math.round(100 * gap / tot)}% of frames around contact, so the timing can’t be trusted. Higher slow-motion or brighter light helps.` : ordered ? 'Legs, trunk, upper arm, then forearm reach top speed in sequence. Treat as a rough guide only.' : `${firstBad || 'Sequence unclear'}. Not a reliable verdict yet: one camera can’t see the trunk rotating, only leaning.`,
     'Rhythm', `${side ? '' : 'Rough guide only from this view: the arm turns towards and away from the camera. '}Top turning speed vs contact: ${peaks.map(p => `${p.name} ${p.ms ?? '–'} ms`).join(', ')}. At ${Math.round(fps * slow)} fps, each frame is ${Math.round(dtMs)} ms.`);
   add('tempo', 'Trophy to contact', Math.round((c - t) * dtMs), 'ms', 'info', 'Shown for reference. Track it across serves for rhythm.', 'Rhythm', 'Time from the trophy position to contact.');
   // 9 Landing
