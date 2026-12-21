@@ -86,7 +86,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <button class="go" id="go" disabled>Analyse serve</button>
     <div class="prog"><i id="bar"></i></div>
     <div id="status">Page didn’t start. Open it from its https link, not from the downloaded file.</div>
-    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 11)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
+    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 12)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
     <div id="lostfile">The page reloaded. <label for="file">Choose the video again</label> to see the snapshots.</div>
     <p class="tip">Film on a tripod, not handheld. Tip: drag the video to just before the toss and tap “Set start here”, then just after landing for the end. Shorter clips analyse faster.</p>
   </div>
@@ -277,9 +277,10 @@ const seek = t => new Promise(res => {
 
 // pick the server: largest person first, then follow the nearest one
 let lastHip = null;
-function pick(poses, W, H) {
+function pick(poses, W, H, world) {
   if (!poses || !poses.length) return null;
-  const pts = poses.map(p => p.map(q => ({ x: q.x * W, y: q.y * H, v: q.visibility ?? 1 })));
+  // 2D points in pixels, plus the model's rough 3D estimate (metres, centred on the hips) where available
+  const pts = poses.map((p, k) => p.map((q, j) => { const o = { x: q.x * W, y: q.y * H, v: q.visibility ?? 1 }, w = world && world[k] && world[k][j]; if (w) { o.wx = w.x; o.wy = w.y; o.wz = w.z; } return o; }));
   const hipOf = p => ({ x: (p[23].x + p[24].x) / 2, y: (p[23].y + p[24].y) / 2 });
   const size = p => { const ys = p.map(q => q.y); return Math.max(...ys) - Math.min(...ys); };
   let best = pts[0];
@@ -296,7 +297,7 @@ async function scan(model, fps, n, W, H, t0, src, label) {
       await decodeFrames(curBuf, { start: A, end: B, fps, n, log: dlog, shouldStop: () => !busy || giveUp, onFrame: (cv, k) => {
         tsBase += 34;
         const r = model.detectForVideo(cv, tsBase);
-        const p = pick(r.landmarks, W, H); out[k] = p; if (p) found++; done++;
+        const p = pick(r.landmarks, W, H, r.worldLandmarks); out[k] = p; if (p) found++; done++;
         const ts = Math.min(1, 540 / Math.max(cv.width, cv.height)); tcv.width = Math.round(cv.width * ts); tcv.height = Math.round(cv.height * ts);
         tctx.drawImage(cv, 0, 0, tcv.width, tcv.height); thumbPending++; tcv.toBlob(b => { thumbs[k] = b; thumbPending--; }, 'image/jpeg', 0.75);
         if (done === 15 && found === 0) giveUp = true;
@@ -315,7 +316,7 @@ async function scan(model, fps, n, W, H, t0, src, label) {
       if (src === 'canvas') { grab.width = W; grab.height = H; gctx.drawImage(vid, 0, 0, W, H); input = grab; }
       r = model.detectForVideo(input, tsBase);
     } catch (e) { dlog(`${engine}/${src}: ${e.message || e}`); return { out, found, failed: true, err: String(e.message || e) }; }
-    const p = pick(r.landmarks, W, H); out.push(p); if (p) found++;
+    const p = pick(r.landmarks, W, H, r.worldLandmarks); out.push(p); if (p) found++;
     // If nothing at all is found early on, this engine or input isn't working on this phone: give up so the next one can try
     if (i === 14 && found === 0) return { out, found, failed: true };
     if (i % 3 === 0) { const el = (performance.now() - t0) / 1000, left = el / (i + 1) * (n - i - 1); bar(0.5 + 0.5 * (i + 1) / n); status(`${label}Checking frame ${i + 1} of ${n}, about ${Math.ceil(left)} s left · person seen in ${found}`); drawPose(p); }

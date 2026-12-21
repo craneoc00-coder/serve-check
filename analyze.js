@@ -2,7 +2,7 @@
 // frames: array, one entry per sampled frame: null (no person) or 33 points {x,y,v} in pixels.
 // opts: {fps: samples per video-second, hand: 'R'|'L', slow: slow-motion factor (1 = real speed)}
 
-export const IDX = { nose: 0, ls: 11, rs: 12, le: 13, re: 14, lw: 15, rw: 16, lh: 23, rh: 24, lk: 25, rk: 26, la: 27, ra: 28, lt: 31, rt: 32 };
+export const IDX = { lear: 7, rear: 8, lheel: 29, rheel: 30, nose: 0, ls: 11, rs: 12, le: 13, re: 14, lw: 15, rw: 16, lh: 23, rh: 24, lk: 25, rk: 26, la: 27, ra: 28, lt: 31, rt: 32 };
 
 export const BONES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28], [27, 31], [28, 32], [27, 29], [28, 30]];
 
@@ -20,12 +20,15 @@ export function smooth(frames, w = 1) {
   return frames.map((f, i) => {
     if (!f) return null;
     return f.map((p, j) => {
-      let x = 0, y = 0, n = 0;
+      let x = 0, y = 0, n = 0, wx = 0, wy = 0, wz = 0;
       for (let k = Math.max(0, i - w); k <= Math.min(frames.length - 1, i + w); k++) {
         const q = frames[k] && frames[k][j];
-        if (q && q.v > 0.2) { x += q.x; y += q.y; n++; }
+        if (q && q.v > 0.2) { x += q.x; y += q.y; n++; if (q.wx !== undefined) { wx += q.wx; wy += q.wy; wz += q.wz; } }
       }
-      return n ? { x: x / n, y: y / n, v: p.v } : p;
+      if (!n) return p;
+      const o = { x: x / n, y: y / n, v: p.v };
+      if (p.wx !== undefined) { o.wx = wx / n; o.wy = wy / n; o.wz = wz / n; }
+      return o;
     });
   });
 }
@@ -100,20 +103,34 @@ export function analyze(raw, opts) {
   // Body size around each frame, so a zooming camera doesn't change the numbers
   const tor = F.map((f, i) => f ? dist(sho(i), hip(i)) : NaN);
   const LL = F.map((f, i) => { const v = near(tor, i, 10); return Number.isFinite(v) ? v : L; });
+  // Rough 3D skeleton from the pose model (metres, centred on the hips). Depth comes from one camera, so it's approximate.
+  const has3 = valid.filter(i => F[i][0].wx !== undefined).length > valid.length * 0.8;
+  const ang3 = (a, b, c) => { if (!a || a.wx === undefined) return NaN; const u = [a.wx - b.wx, a.wy - b.wy, a.wz - b.wz], v = [c.wx - b.wx, c.wy - b.wy, c.wz - b.wz]; const d = Math.hypot(...u) * Math.hypot(...v); return d ? Math.acos(Math.max(-1, Math.min(1, (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / d))) * 180 / Math.PI : NaN; };
 
   const knee0 = i => {
-    const a = ang(P(i, 'lh'), P(i, 'lk'), P(i, 'la')), b = ang(P(i, 'rh'), P(i, 'rk'), P(i, 'ra'));
+    const A3 = has3 ? ang3 : ang;
+    const a = A3(P(i, 'lh'), P(i, 'lk'), P(i, 'la')), b = A3(P(i, 'rh'), P(i, 'rk'), P(i, 'ra'));
     return Math.min(Number.isFinite(a) ? a : 999, Number.isFinite(b) ? b : 999) === 999 ? NaN : Math.min(Number.isFinite(a) ? a : 999, Number.isFinite(b) ? b : 999);
   };
   const kneeS = medFilt(F.map((f, i) => f ? knee0(i) : NaN));
   const knee = i => kneeS[i];
+  // Arms stay 2D: on these clips the 3D estimate of a fast-moving arm was worse than the flat picture (legs are fine in 3D)
   const elbowHS = medFilt(F.map((f, i) => f ? ang(P(i, H.s), P(i, H.e), P(i, H.w)) : NaN));
   const elbowH = i => elbowHS[i];
   const elbowT = i => ang(P(i, T.s), P(i, T.e), P(i, T.w));
 
   // Contact: hitting wrist at its highest point
   // Contact, step 1: hitting hand at its highest above the shoulder, among frames where it is above the head
-  const c0 = argBest(valid, i => P(i, H.w).v > 0.3 && P(i, H.w).y < P(i, 'nose').y ? P(i, H.w).y - P(i, H.s).y : NaN, (a, b) => a < b);
+  // The tossing hand must have come down by then (this also skips frames where the model swapped the two arms at the trophy)
+  const tossDown = i => P(i, T.w).y > P(i, T.s).y + 0.05 * LL0(i);
+  // …and after contact the hand comes down fast (follow-through); at the trophy it stays up
+  const followDrop = i => { const j = valid.find(k => k >= i + frames(0.1)); return j == null || j > i + frames(0.2) ? NaN : (P(j, H.w).y - P(i, H.w).y) / LL0(i); };
+  const cand = i => P(i, H.w).y < P(i, 'nose').y && tossDown(i);
+  // Height of the hand above the shoulder: 3D when available (a 2D view from behind shrinks an arm reaching forward)
+  const has3e = F[valid[0]][0].wx !== undefined;
+  const handUp = i => has3e ? P(i, H.s).wy - P(i, H.w).wy : (P(i, H.s).y - P(i, H.w).y) / LL0(i);
+  let c0 = argBest(valid, i => cand(i) && followDrop(i) >= 0.35 ? handUp(i) : NaN, (a, b) => a > b);
+  if (c0 < 0) c0 = argBest(valid, i => cand(i) ? handUp(i) : NaN, (a, b) => a > b);
   // Step 2: the hand peaks a little before the racket meets the ball (the racket is still coming up behind it).
   // Contact is when the body is most stretched (hip to hand) in the next ~60 ms.
   const stretch = i => dist(P(i, H.h), P(i, H.w)) / LL0(i);
@@ -130,7 +147,7 @@ export function analyze(raw, opts) {
   // Trophy: deepest knee bend after the toss peaks (legs loaded, toss arm up, racket up behind)
   let t0 = tp;
   if (t0 < 0) { t0 = Math.max(0, c - frames(0.6)); warnings.push('Tossing arm not clear, so the trophy position is estimated.'); }
-  const kIdx = argBest(inRange(t0, c - Math.max(1, frames(0.08))), knee, (a, b) => a < b);
+  const kIdx = argBest(inRange(t0, c - Math.max(1, frames(0.2))), knee, (a, b) => a < b);
   if (kIdx < 0) warnings.push('Knees not clearly visible.');
   const t = kIdx >= 0 ? kIdx : t0;
   // Racket drop: hitting hand lowest behind the back between trophy and contact
@@ -184,7 +201,17 @@ export function analyze(raw, opts) {
   add('knee', 'Deepest knee bend', r(kT), '°',
     !Number.isFinite(kT) ? 'na' : kT <= 140 && kT >= 95 ? 'good' : kT < 95 ? 'ok' : kT <= 155 ? 'ok' : 'work',
     !Number.isFinite(kT) ? 'Knees not visible.' : kT < 95 ? 'Very deep bend. Check it isn’t slowing the rhythm.' : kT <= 140 ? 'Good loading of the legs.' : kT <= 155 ? 'Some bend. A little more knee flex at the trophy adds power.' : 'Legs are nearly straight. Bend the knees at the trophy to load up.',
-    'Legs', 'Smallest knee angle between trophy and contact (180° = straight). Starter target: 110–140°. Only reliable when filmed exactly side-on.');
+    'Legs', `Smallest knee angle between trophy and contact (180° = straight). Starter target: 110–140°. ${has3 ? 'From the 3D estimate (about ±10°), so it works from any view.' : 'Only reliable when filmed exactly side-on.'}`);
+  // Hip bend (3D): trunk vs thigh, deepest between the toss and contact
+  if (has3) {
+    const hipA = i => { const a = ang3(P(i, 'ls'), P(i, 'lh'), P(i, 'lk')), b = ang3(P(i, 'rs'), P(i, 'rh'), P(i, 'rk')); return (a + b) / 2; };
+    const hS = medFilt(F.map((f, i) => f ? hipA(i) : NaN));
+    const hIdx = argBest(inRange(t0, c - 1), i => hS[i], (a, b) => a < b);
+    const hb = hIdx >= 0 ? hS[hIdx] : NaN;
+    add('hipbend', 'Deepest hip bend', r(hb), '°', Number.isFinite(hb) ? 'info' : 'na',
+      'Shown for reference while we set targets. Lower = more bend at the hips (sitting into the legs); 180° = straight.',
+      'Legs', 'Angle between trunk and thigh, from the 3D estimate (about ±10°).');
+  }
   // 2 Leg drive
   const drive = (hip(kIdx >= 0 ? kIdx : t).y - hip(c).y) / LL[c];
   add('drive', 'Leg drive (hip rise)', r(drive, 2), '× torso',
@@ -239,6 +266,60 @@ export function analyze(raw, opts) {
   add('lat', 'Contact sideways from head', r(lat, 2), '× torso', 'info',
     'Positive = out to the hitting-arm side, 0 = over the head. Slice serves are usually further out, kick serves closer to or over the head.',
     'Contact', 'Hitting hand left or right of the nose at contact, in torso lengths.');
+  // Toss placement: tossing hand at its peak, left/right of the head
+  if (tp >= 0) {
+    const tl = (R ? 1 : -1) * (view === 'back' ? 1 : -1) * (P(tp, T.w).x - P(tp, 'nose').x) / LL[tp];
+    add('tossx', 'Toss hand sideways from head', r(tl, 2), '× torso', 'info',
+      'Positive = towards the hitting-arm side. Compare across serves: a toss that wanders shows up here. The ball itself isn’t tracked.',
+      'Toss', 'Tossing hand left or right of the nose at its highest point, in torso lengths.');
+  }
+  // Head still: does the head drop towards the shoulders just after contact?
+  const headUp = i => { const e = mid(P(i, 'lear'), P(i, 'rear')), h = { x: (e.x + P(i, 'nose').x) / 2, y: (e.y + P(i, 'nose').y) / 2 }; return (sho(i).y - h.y) / LL[i]; };
+  const ca = inRange(c + 1, c + frames(0.12)).pop();
+  if (ca != null) {
+    const drop = headUp(ca) - headUp(c);
+    add('head', 'Head steady after contact', r(drop, 2), '× torso',
+      drop >= -0.08 ? 'good' : drop >= -0.15 ? 'ok' : 'work',
+      drop >= -0.08 ? 'Head stays up through contact.' : drop >= -0.15 ? 'Head starts to drop just after contact. Keep it up a moment longer.' : 'Head pulls down right after contact. Keep the eyes up on the contact point.',
+      'Contact', 'Change in head height above the shoulders in the ~0.1 s after contact. Negative = head dropping.');
+  }
+  // Balance on landing: sideways lean of the trunk
+  if (l >= 0) {
+    const sl = Math.abs(Math.atan2(sho(l).x - hip(l).x, hip(l).y - sho(l).y) * 180 / Math.PI);
+    add('balance', 'Balance on landing (sideways lean)', r(sl), '°', sl <= 12 ? 'good' : sl <= 20 ? 'ok' : 'work',
+      sl <= 12 ? 'Lands balanced, trunk upright.' : sl <= 20 ? 'Some sideways lean on landing.' : 'Falling off to the side on landing. Check the toss position and stay tall through contact.',
+      'Finish', 'How far the trunk leans sideways at touchdown. Starter target: 12° or less.');
+  }
+  // From behind: stance and body turn, from the 3D estimate
+  if (view === 'back' && has3) {
+    const sg = R ? 1 : -1;
+    const phi = (a, b) => i => { const p = P(i, a), q = P(i, b); return -Math.atan2(q.wz - p.wz, sg * (q.wx - p.wx)) * 180 / Math.PI; };
+    const wrap = x => ((x + 180) % 360 + 360) % 360 - 180;
+    const at = (fn, i, w = 2) => near(F.map((f, j) => f && Math.abs(j - i) <= w ? fn(j) : NaN), i, w); // median over a few frames
+    const feet = phi(T.s === 'ls' ? 'lheel' : 'rheel', T.s === 'ls' ? 'rheel' : 'lheel'), shoP = phi(T.s, H.s), hipP = phi(T.h, H.h);
+    const st0 = valid[0], st1 = Math.max(st0 + 4, (tp >= 0 ? tp : t) - frames(1.0));
+    const sw = inRange(st0, st1);
+    const feet0 = median(sw.map(feet)), sho0 = median(sw.map(shoP));
+    const stance = Math.abs(Math.asin(Math.abs(Math.sin(feet0 * Math.PI / 180))) * 180 / Math.PI);
+    add('stance', 'Stance angle at the start', r(stance), '°', 'info',
+      stance < 20 ? 'Feet lined up almost along the baseline (very closed, McEnroe-like).' : stance <= 50 ? 'Feet angled between the baseline and the net (neutral).' : 'Feet pointing more towards the net (open).',
+      'Stance', '0° = feet in a line along the baseline, 90° = feet in a line pointing at the net. From the 3D estimate (about ±15–20°). Film from directly behind.');
+    const shT = at(shoP, t), hpT = at(hipP, t);
+    add('shturn', 'Shoulder turn at trophy', r(wrap(shT)), '°', 'info',
+      `0° = square to the net, 90° = side-on, more than 90° = turned past side-on, back to the net. Turned ${r(wrap(shT - sho0))}° from the start position.`,
+      'Turn', 'Direction of the shoulder line at the trophy, from the 3D estimate (about ±15–20°). Assumes the camera is directly behind.');
+    add('shfeet', 'Shoulders vs stance line', r(wrap(shT - feet0)), '°', 'info',
+      'How far the shoulder line is turned compared with the line of the feet. Positive = turned further than the feet. Camera angle cancels out of this one.',
+      'Turn', 'Shoulder line at trophy minus feet line at the start.');
+    add('hipturn', 'Hip turn at trophy', r(wrap(hpT)), '°', 'info',
+      '0° = square to the net, 90° = side-on.', 'Turn', 'Direction of the hip line at the trophy, from the 3D estimate (about ±15–20°).');
+    const seps = inRange(t, c).map(i => wrap(shoP(i) - hipP(i))).filter(Number.isFinite);
+    const sep = seps.length ? median(seps.slice().sort((a, b) => b - a).slice(0, 3)) : NaN; // near the biggest, ignoring one-frame spikes
+    add('sep', 'Hip–shoulder separation', r(sep), '°',
+      !Number.isFinite(sep) ? 'na' : sep >= 15 ? 'good' : sep >= 5 ? 'ok' : 'work',
+      sep >= 15 ? 'Shoulders stay turned while the hips start to open. Good stretch.' : sep >= 5 ? 'Some separation. Let the hips lead the shoulders more.' : 'Hips and shoulders turn together. Let the hips start opening while the shoulders stay back.',
+      'Turn', 'Largest gap between shoulder turn and hip turn from trophy to contact. Starter target: 15° or more. Camera angle cancels out.');
+  }
   }
   // 8 Kinetic chain
   // Angular speed of each link: knee straightening, trunk, upper arm, forearm. Angles don't change when the camera pans or zooms.
