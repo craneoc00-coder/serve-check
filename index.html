@@ -86,7 +86,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <button class="go" id="go" disabled>Analyse serve</button>
     <div class="prog"><i id="bar"></i></div>
     <div id="status">Page didn’t start. Open it from its https link, not from the downloaded file.</div>
-    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 12)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
+    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 13)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
     <div id="lostfile">The page reloaded. <label for="file">Choose the video again</label> to see the snapshots.</div>
     <p class="tip">Film on a tripod, not handheld. Tip: drag the video to just before the toss and tap “Set start here”, then just after landing for the end. Shorter clips analyse faster.</p>
   </div>
@@ -175,6 +175,33 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <div id="baseout"></div>
   </div>
 </section>
+<style>
+#viewer{position:fixed;inset:0;z-index:50;background:#06101c;display:none;overflow-y:auto;padding:16px 12px 28px}
+#viewer.on{display:block}
+#viewer .vbox{max-width:760px;margin:0 auto;color:#eef3fa}
+#viewer .vtop{display:flex;gap:10px;align-items:flex-start;justify-content:space-between}
+#viewer h3{font-size:28px;color:#fff}
+#viewer .vval{font:700 40px/1 "Barlow Condensed",sans-serif;color:var(--ball);margin-top:4px}
+#viewer .vval em{font:500 15px Inter,sans-serif;color:#9fb0c6;font-style:normal;margin-inline-start:6px}
+#viewer .shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px;margin-top:14px}
+#viewer figure{margin:0;background:#0a1626;border-radius:12px;overflow:hidden}
+#viewer canvas{display:block;width:100%}
+#viewer figcaption{padding:8px 12px;font-size:14px;color:#cfe0f5}
+#viewer p{color:#d6e3f5;margin:12px 0 0}
+#viewer .vnav{display:flex;gap:10px;margin-top:16px}
+#viewer .vnav button{flex:1;background:#132640;color:#fff;border:1px solid #24395a}
+#viewer .x{background:#132640;color:#fff;border:1px solid #24395a;min-width:44px;font-size:20px}
+.m.tap{cursor:pointer}
+.m .see{display:inline-block;margin-inline-start:8px;font-size:13px;font-weight:600;color:var(--court)}
+:root[data-theme=dark] .m .see{color:var(--ball)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .m .see{color:var(--ball)}}
+</style>
+<div id="viewer" role="dialog" aria-modal="true" aria-labelledby="vtitle"><div class="vbox">
+  <div class="vtop"><div><h3 id="vtitle"></h3><div class="vval" id="vval"></div></div><button class="x" id="vclose" aria-label="Close">×</button></div>
+  <div class="shots" id="vshots"></div>
+  <p id="vcue"></p>
+  <div class="vnav"><button id="vprev">‹ Previous check</button><button id="vnext">Next check ›</button></div>
+</div></div>
 </main>
 <script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
 
@@ -443,7 +470,11 @@ function render() {
   document.querySelectorAll('.key').forEach(b => b.onclick = () => { show(+b.dataset.f); $('stage').scrollIntoView({ behavior: 'smooth', block: 'center' }); });
   $('scrub').max = frames.length - 1;
   const lab = { good: 'Good', ok: 'Close', work: 'Work on', info: 'For reference', na: 'Not visible' };
-  $('metrics').innerHTML = M.map(m => `<div class="m ${m.status}"><small>${esc(m.group)}</small><h3 style="font-size:20px;margin-top:2px">${esc(m.label)}</h3><div class="v">${m.value === null ? '–' : esc(m.value)}<em>${esc(m.unit)}</em></div><span class="st">${lab[m.status]}</span><p>${esc(m.cue)}</p><details><summary>How it’s measured</summary>${esc(m.info)}</details></div>`).join('');
+  $('metrics').innerHTML = M.map((m, i) => `<div class="m ${m.status}${m.views && m.views.length ? ' tap" role="button" tabindex="0" data-i="' + i : ''}"><small>${esc(m.group)}</small>${m.views && m.views.length ? '<span class="see">See it on the frame ›</span>' : ''}<h3 style="font-size:20px;margin-top:2px">${esc(m.label)}</h3><div class="v">${m.value === null ? '–' : esc(m.value)}<em>${esc(m.unit)}</em></div><span class="st">${lab[m.status]}</span><p>${esc(m.cue)}</p><details><summary>How it’s measured</summary>${esc(m.info)}</details></div>`).join('');
+  document.querySelectorAll('.m.tap').forEach(el => {
+    const go = e => { if (e.target.closest('details')) return; openViewer(+el.dataset.i); };
+    el.addEventListener('click', go); el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(e); } });
+  });
   drawChart(); drawKeys(); baseline();
   $('save').disabled = false; $('save').textContent = 'Save to player baseline'; $('basemsg').textContent = '';
 }
@@ -465,6 +496,109 @@ function drawChart() {
 $('scrub').oninput = e => show(+e.target.value);
 $('prev').onclick = () => show(cur - 1); $('next').onclick = () => show(cur + 1);
 vid.addEventListener('seeked', () => { if (res && !busy) { const i = Math.round((vid.currentTime - res.A) * res.fpsS); if (i >= 0 && i < frames.length) { drawPose(frames[i]); $('scrub').value = i; cur = i; } else ctx.clearRect(0, 0, ov.width, ov.height); } });
+
+// ---------- check viewer: the frame(s) a check was measured on, with the measurement drawn ----------
+let vIdx = -1;
+const tapList = () => res ? res.metrics.map((m, i) => m.views && m.views.length ? i : -1).filter(i => i >= 0) : [];
+async function frameImage(f) {
+  const img = await getThumb(f);
+  if (img) return { src: img, q: img.width / vid.videoWidth };
+  if (!vid.src) return null;
+  await seek(res.A + f / res.fpsS); return { src: vid, q: 1 };
+}
+function drawAnns(c, anns, X, Y, s, W, H) {
+  const lw = Math.max(2.5, W / 160), fs = Math.round(Math.max(13, W / 26));
+  const col = a => a.col === 'hip' ? '#5fd3ff' : '#d9f24a';
+  const label = (text, x, y) => {
+    if (!text) return;
+    c.font = `600 ${fs}px Inter, sans-serif`;
+    const w = c.measureText(text).width + fs * 0.8, h = fs * 1.5;
+    x = Math.min(Math.max(x - w / 2, 4), W - w - 4); y = Math.min(Math.max(y - h / 2, 4), H - h - 4);
+    c.fillStyle = 'rgba(6,14,26,.82)'; c.beginPath(); c.roundRect ? c.roundRect(x, y, w, h, h / 2) : c.rect(x, y, w, h); c.fill();
+    c.fillStyle = '#fff'; c.textBaseline = 'middle'; c.fillText(text, x + fs * 0.4, y + h / 2);
+  };
+  const stroke = (pts, color, width, dash) => {
+    c.save(); c.setLineDash(dash || []); c.lineCap = 'round';
+    c.strokeStyle = 'rgba(6,14,26,.7)'; c.lineWidth = width + 3; c.beginPath(); pts.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y)); c.stroke();
+    c.strokeStyle = color; c.lineWidth = width; c.beginPath(); pts.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y)); c.stroke(); c.restore();
+  };
+  for (const a of anns) {
+    const A = a.a && [X(a.a.x), Y(a.a.y)], B = a.b && [X(a.b.x), Y(a.b.y)];
+    if (a.k === 'ref') { stroke(a.d === 'h' ? [[0, A[1]], [W, A[1]]] : [[A[0], 0], [A[0], H]], 'rgba(255,255,255,.85)', lw * 0.6, [lw * 2.5, lw * 2]); continue; }
+    if (a.k === 'line') { stroke([A, B], col(a), lw * 1.3); label(a.text, (A[0] + B[0]) / 2, (A[1] + B[1]) / 2 - fs * 1.2); continue; }
+    if (a.k === 'pt') { c.fillStyle = col(a); c.strokeStyle = 'rgba(6,14,26,.8)'; c.lineWidth = 3; c.beginPath(); c.arc(A[0], A[1], lw * 2.2, 0, 7); c.fill(); c.stroke(); label(a.text, A[0], A[1] - fs * 1.4); continue; }
+    if (a.k === 'gap') {
+      stroke([A, B], col(a), lw * 1.1);
+      const dx = B[0] - A[0], dy = B[1] - A[1], L = Math.hypot(dx, dy) || 1, nx = -dy / L * lw * 3, ny = dx / L * lw * 3;
+      stroke([[A[0] - nx, A[1] - ny], [A[0] + nx, A[1] + ny]], col(a), lw); stroke([[B[0] - nx, B[1] - ny], [B[0] + nx, B[1] + ny]], col(a), lw);
+      label(a.text, (A[0] + B[0]) / 2 + (Math.abs(dy) > Math.abs(dx) ? fs * 3.2 : 0), (A[1] + B[1]) / 2 - (Math.abs(dy) > Math.abs(dx) ? 0 : fs * 1.3)); continue;
+    }
+    if (a.k === 'angle') {
+      const C = [X(a.c.x), Y(a.c.y)];
+      stroke([A, B, C], col(a), lw * 1.3);
+      const a1 = Math.atan2(A[1] - B[1], A[0] - B[0]), a2 = Math.atan2(C[1] - B[1], C[0] - B[0]);
+      let d = a2 - a1; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI;
+      const rad = Math.max(lw * 4, 0.35 * Math.min(Math.hypot(A[0] - B[0], A[1] - B[1]), Math.hypot(C[0] - B[0], C[1] - B[1])));
+      c.save(); c.strokeStyle = col(a); c.lineWidth = lw; c.beginPath(); c.arc(B[0], B[1], rad, a1, a1 + d, d < 0); c.stroke(); c.restore();
+      const mid = a1 + d / 2; label(a.text, B[0] - Math.cos(mid) * (rad + fs * 1.6), B[1] - Math.sin(mid) * (rad + fs * 1.6));
+    }
+  }
+}
+async function drawShot(cv, sh) {
+  const im = await frameImage(sh.f), W0 = vid.videoWidth || 1280, H0 = vid.videoHeight || 720;
+  // crop around the player and everything drawn
+  const ps = sh.pts.filter(Boolean).concat(...sh.anns.map(a => [a.a, a.b, a.c].filter(Boolean)));
+  const xs = ps.map(p => p.x), ys = ps.map(p => p.y);
+  const ph = Math.max(...ys) - Math.min(...ys), pad = ph * 0.18;
+  let x0 = Math.max(0, Math.min(...xs) - pad), x1 = Math.min(W0, Math.max(...xs) + pad), y0 = Math.max(0, Math.min(...ys) - pad), y1 = Math.min(H0, Math.max(...ys) + pad);
+  const cw = Math.round(Math.min(900, cv.parentElement.clientWidth * devicePixelRatio || 600)), s = cw / (x1 - x0), ch = Math.round(Math.min((y1 - y0) * s, cw * 1.6));
+  cv.width = cw; cv.height = ch;
+  const c = cv.getContext('2d'), ss = Math.min(cw / (x1 - x0), ch / (y1 - y0)), ox = (cw - (x1 - x0) * ss) / 2, oy = (ch - (y1 - y0) * ss) / 2;
+  const X = x => ox + (x - x0) * ss, Y = y => oy + (y - y0) * ss;
+  c.fillStyle = '#0a1626'; c.fillRect(0, 0, cw, ch);
+  if (im) c.drawImage(im.src, x0 * im.q, y0 * im.q, (x1 - x0) * im.q, (y1 - y0) * im.q, ox, oy, (x1 - x0) * ss, (y1 - y0) * ss);
+  c.fillStyle = 'rgba(6,14,26,.25)'; c.fillRect(0, 0, cw, ch);
+  c.globalAlpha = 0.55; skel(c, sh.pts.map(p => p ? { ...p, v: 1 } : { x: 0, y: 0, v: 0 }), ss, ss, ox - x0 * ss, oy - y0 * ss, Math.max(2, cw / 260)); c.globalAlpha = 1;
+  drawAnns(c, sh.anns, X, Y, ss, cw, ch);
+  if (sh.top && sh.top.length) drawTop(c, sh.top, cw, ch);
+}
+// Bird's-eye inset for turn checks: net at the top, 0° = line across (square to the net), 90° = pointing at the net
+function drawTop(c, lines, cw, ch) {
+  const S = Math.round(Math.min(cw, ch) * 0.42), x0 = cw - S - 8, y0 = 8, cx = x0 + S / 2, cy = y0 + S * 0.56, R = S * 0.34, fs = Math.max(11, Math.round(S / 11));
+  c.save();
+  c.fillStyle = 'rgba(6,14,26,.88)'; c.beginPath(); c.roundRect ? c.roundRect(x0, y0, S, S, 12) : c.rect(x0, y0, S, S); c.fill();
+  c.font = `600 ${fs}px Inter, sans-serif`; c.textBaseline = 'middle'; c.textAlign = 'center';
+  c.fillStyle = '#9fb0c6'; c.fillText('Net', cx, y0 + fs); c.fillRect(x0 + S * 0.2, y0 + fs * 1.9, S * 0.6, 2);
+  c.fillText('Seen from above', cx, y0 + S - fs * 0.9);
+  const colr = { hip: '#5fd3ff', feet: '#ffffff', dim: 'rgba(255,255,255,.4)' };
+  lines.forEach((l, k) => {
+    const r = l.a * Math.PI / 180, dx = Math.cos(r) * R, dy = -Math.sin(r) * R;
+    c.strokeStyle = colr[l.col] || '#d9f24a'; c.lineWidth = Math.max(3, S / 45); c.lineCap = 'round';
+    c.beginPath(); c.moveTo(cx - dx, cy - dy); c.lineTo(cx + dx, cy + dy); c.stroke();
+    c.beginPath(); c.arc(cx + dx, cy + dy, c.lineWidth * 1.1, 0, 7); c.fillStyle = c.strokeStyle; c.fill(); // dot = hitting-arm side
+    c.fillStyle = '#fff'; c.textAlign = 'left'; c.fillText(`${l.label} ${l.a}°`, x0 + 8, y0 + fs * (3.2 + k * 1.4));
+  });
+  c.restore();
+}
+async function openViewer(i) {
+  const m = res && res.metrics[i]; if (!m || !m.views || !m.views.length) return;
+  vIdx = i;
+  $('vtitle').textContent = m.label;
+  $('vval').innerHTML = `${m.value === null ? '–' : esc(m.value)}<em>${esc(m.unit)}</em>`;
+  $('vcue').textContent = m.cue;
+  $('vshots').innerHTML = m.views.map(v => `<figure><canvas></canvas><figcaption>${esc(v.cap)} · ${fmt(v.f / res.fpsS)}</figcaption></figure>`).join('');
+  $('viewer').classList.add('on'); document.body.style.overflow = 'hidden';
+  const list = tapList(), k = list.indexOf(i);
+  $('vprev').disabled = k <= 0; $('vnext').disabled = k < 0 || k >= list.length - 1;
+  const cvs = [...$('vshots').querySelectorAll('canvas')];
+  for (let j = 0; j < cvs.length; j++) { if (vIdx !== i) return; await drawShot(cvs[j], m.views[j]); }
+}
+const closeViewer = () => { $('viewer').classList.remove('on'); document.body.style.overflow = ''; vIdx = -1; };
+$('vclose').onclick = closeViewer;
+$('viewer').addEventListener('click', e => { if (e.target.id === 'viewer') closeViewer(); });
+const stepViewer = dlt => { const list = tapList(), k = list.indexOf(vIdx); const n2 = list[k + dlt]; if (n2 != null) openViewer(n2); };
+$('vprev').onclick = () => stepViewer(-1); $('vnext').onclick = () => stepViewer(1);
+addEventListener('keydown', e => { if (vIdx < 0) return; if (e.key === 'Escape') closeViewer(); if (e.key === 'ArrowLeft') stepViewer(-1); if (e.key === 'ArrowRight') stepViewer(1); });
 
 // ---------- baseline (kept in this browser only) ----------
 const KEY = 'serveBaseline.v1';

@@ -195,6 +195,18 @@ export function analyze(raw, opts) {
   const M = [];
   const add = (key, label, value, unit, status, cue, group, info) => M.push({ key, label, value, unit, status, cue, group, info });
   const r = (v, p = 0) => Number.isFinite(v) ? +v.toFixed(p) : null;
+  // Frames to show when a check is tapped, with what was measured drawn on them (points in video pixels)
+  const xy = q => q && Number.isFinite(q.x) ? { x: +q.x.toFixed(1), y: +q.y.toFixed(1) } : null;
+  const shot = (f, cap, anns = []) => f >= 0 && F[f] ? { f, cap, pts: F[f].map(xy), anns: anns.filter(a => a && a.a) } : null;
+  const vw = (...shots) => { M[M.length - 1].views = shots.filter(Boolean); };
+  const top = (sh, lines) => { if (sh) sh.top = lines.filter(l => Number.isFinite(l.a)).map(l => ({ ...l, a: Math.round(l.a) })); return sh; }; // bird's-eye diagram of 3D line directions
+  const An = (i, a, b, c, text) => ({ k: 'angle', a: xy(P(i, a)), b: xy(P(i, b)), c: xy(P(i, c)), text });
+  const Ln = (a, b, text, col) => ({ k: 'line', a: xy(a), b: xy(b), text, col });
+  const Ref = (p, d) => ({ k: 'ref', a: xy(p), d });           // dashed guide through p: 'h' horizontal, 'v' vertical
+  const Pt = (p, text) => ({ k: 'pt', a: xy(p), text });
+  const Gap = (a, b, text) => ({ k: 'gap', a: xy(a), b: xy(b), text }); // measured distance between two points
+  const deg = v => Number.isFinite(v) ? `${Math.round(v)}°` : '';
+  const sideOf = (i, j) => { const A3 = has3 ? ang3 : ang; return A3(P(i, 'l' + j[0]), P(i, 'l' + j[1]), P(i, 'l' + j[2])) <= A3(P(i, 'r' + j[0]), P(i, 'r' + j[1]), P(i, 'r' + j[2])) ? 'l' : 'r'; };
 
   // 1 Knee bend at trophy
   const kT = kIdx >= 0 ? knee(kIdx) : NaN;
@@ -202,6 +214,7 @@ export function analyze(raw, opts) {
     !Number.isFinite(kT) ? 'na' : kT <= 140 && kT >= 95 ? 'good' : kT < 95 ? 'ok' : kT <= 155 ? 'ok' : 'work',
     !Number.isFinite(kT) ? 'Knees not visible.' : kT < 95 ? 'Very deep bend. Check it isn’t slowing the rhythm.' : kT <= 140 ? 'Good loading of the legs.' : kT <= 155 ? 'Some bend. A little more knee flex at the trophy adds power.' : 'Legs are nearly straight. Bend the knees at the trophy to load up.',
     'Legs', `Smallest knee angle between trophy and contact (180° = straight). Starter target: 110–140°. ${has3 ? 'From the 3D estimate (about ±10°), so it works from any view.' : 'Only reliable when filmed exactly side-on.'}`);
+  if (kIdx >= 0) { const sd = sideOf(kIdx, 'hka'); vw(shot(kIdx, 'Deepest knee bend', [An(kIdx, sd + 'h', sd + 'k', sd + 'a', deg(kT))])); }
   // Hip bend (3D): trunk vs thigh, deepest between the toss and contact
   if (has3) {
     const hipA = i => { const a = ang3(P(i, 'ls'), P(i, 'lh'), P(i, 'lk')), b = ang3(P(i, 'rs'), P(i, 'rh'), P(i, 'rk')); return (a + b) / 2; };
@@ -211,6 +224,7 @@ export function analyze(raw, opts) {
     add('hipbend', 'Deepest hip bend', r(hb), '°', Number.isFinite(hb) ? 'info' : 'na',
       'Shown for reference while we set targets. Lower = more bend at the hips (sitting into the legs); 180° = straight.',
       'Legs', 'Angle between trunk and thigh, from the 3D estimate (about ±10°).');
+    if (hIdx >= 0) { const sd = sideOf(hIdx, 'shk'); vw(shot(hIdx, 'Deepest hip bend', [An(hIdx, sd + 's', sd + 'h', sd + 'k', deg(hb))])); }
   }
   // 2 Leg drive
   const drive = (hip(kIdx >= 0 ? kIdx : t).y - hip(c).y) / LL[c];
@@ -218,31 +232,38 @@ export function analyze(raw, opts) {
     drive >= 0.2 ? 'good' : drive >= 0.1 ? 'ok' : 'work',
     drive >= 0.2 ? 'Strong push up into the ball.' : drive >= 0.1 ? 'Some drive. Push up harder from the bent knees.' : 'Little upward drive. Push up from the legs into contact.',
     'Legs', 'How far the hips rise from the deepest knee bend to contact, in torso lengths. Needs a still camera. Starter target: 0.2 or more.');
+  { const k0 = kIdx >= 0 ? kIdx : t, h0 = hip(k0), hc = hip(c);
+    vw(shot(k0, 'Deepest knee bend', [Pt(h0, 'Hips'), Ref(h0, 'h')]), shot(c, 'Contact', [Ref({ x: hc.x, y: h0.y }, 'h'), Gap({ x: hc.x, y: h0.y }, hc, `${r(drive, 2)}× torso`), Pt(hc, 'Hips')])); }
   // 3 Toss arm
   const tE = tp >= 0 ? elbowT(tp) : NaN;
   add('toss', 'Tossing arm straight', r(tE), '°',
     !Number.isFinite(tE) ? 'na' : tE >= 160 ? 'good' : tE >= 145 ? 'ok' : 'work',
     !Number.isFinite(tE) ? 'Tossing arm not visible.' : tE >= 160 ? 'Straight tossing arm. Good for a consistent toss.' : tE >= 145 ? 'Slight bend. Lift the toss from the shoulder with a straighter arm.' : 'Tossing arm is bent. Keep it straight and lift from the shoulder.',
     'Toss', 'Elbow angle of the tossing arm at its highest point. Starter target: 160° or more.');
+  if (tp >= 0) vw(shot(tp, 'Toss arm at its highest', [An(tp, T.s, T.e, T.w, deg(tE))]));
   const tH = tp >= 0 ? (P(tp, 'nose').y - P(tp, T.w).y) / LL[tp] : NaN;
   add('tossh', 'Toss arm height above head', r(tH, 2), '× torso', 'info',
     'Shown for reference. Compare across serves to check the toss is repeatable.', 'Toss', 'Tossing hand height above the nose at its peak. The ball itself isn’t tracked.');
+  if (tp >= 0) vw(shot(tp, 'Toss arm at its highest', [Ref(P(tp, 'nose'), 'h'), Gap({ x: P(tp, T.w).x, y: P(tp, 'nose').y }, P(tp, T.w), `${r(tH, 2)}× torso`)]));
   // 4 Racket drop
   const dE = elbowH(d), elbUp = (P(d, H.s).y - P(d, H.e).y) / LL[d];
   add('drop', 'Racket drop (elbow bend)', r(dE), '°',
     !Number.isFinite(dE) ? 'na' : view === 'front' ? 'info' : dE <= 90 ? 'good' : dE <= 110 ? 'ok' : 'work',
     !Number.isFinite(dE) ? 'Hitting arm not visible.' : view === 'front' ? 'From the front the racket drop is hidden behind the body, so this is only a rough reading.' : dE <= 90 ? `Deep drop.${elbUp < -0.1 ? ' But the elbow sits low. Keep it at shoulder height or higher.' : ''}` : dE <= 110 ? 'Medium drop. Let the racket fall deeper behind the back.' : 'Shallow drop. Relax the arm and let the racket head fall behind the back.',
     'Swing', 'Hitting elbow angle when the hand is lowest behind the back. Starter target: 90° or less. Reads too straight if the camera is behind the player.');
+  vw(shot(d, 'Deepest racket drop', [An(d, H.s, H.e, H.w, deg(dE))]));
   // 5 Reach at contact
   const cE = elbowH(c), reach = (P(c, 'nose').y - P(c, H.w).y) / LL[c];
   add('ext', 'Arm extension at contact', r(cE), '°',
     !Number.isFinite(cE) ? 'na' : cE >= 160 ? 'good' : cE >= 150 ? 'ok' : 'work',
     cE >= 160 ? 'Full reach at contact.' : cE >= 150 ? 'Nearly full reach. Stretch up a little more.' : 'Arm is bent at contact. Reach up and hit at full stretch.',
     'Contact', 'Hitting elbow angle at contact (180° = straight). Starter target: 160° or more.');
+  vw(shot(c, 'Contact', [An(c, H.s, H.e, H.w, deg(cE))]));
   add('reach', 'Contact height above head', r(reach, 2), '× torso',
     reach >= 0.8 ? 'good' : reach >= 0.65 ? 'ok' : 'work',
     reach >= 0.8 ? 'Contact high above the head.' : reach >= 0.65 ? 'Contact a bit low. Hit at full reach.' : 'Contact is low. Let the ball come to full reach, or toss higher.',
     'Contact', 'Hitting hand height above the nose at contact, in torso lengths. Starter target: 0.8 or more.');
+  vw(shot(c, 'Contact', [Ref(P(c, 'nose'), 'h'), Gap({ x: P(c, H.w).x, y: P(c, 'nose').y }, P(c, H.w), `${r(reach, 2)}× torso`)]));
   if (side) {
   // 6 Contact in front
   const front = frontToe ? dir * (P(c, H.w).x - frontToe.x) / LL[c] : NaN;
@@ -250,11 +271,13 @@ export function analyze(raw, opts) {
     !Number.isFinite(front) ? 'na' : front > 1 ? 'ok' : front >= 0.1 ? 'good' : front >= -0.1 ? 'ok' : 'work',
     !Number.isFinite(front) ? 'Front foot not visible.' : front > 1 ? 'Very far in front. Check the toss isn’t too far forward.' : front >= 0.1 ? 'Contact is in front, into the court.' : front >= -0.1 ? 'Contact is about level with the front foot. Toss slightly more into the court.' : 'Contact is behind the front foot. Toss further into the court.',
     'Contact', 'Hitting hand ahead of the front toe (at trophy) along the serve direction. Starter target: 0.1–1.0.');
+  if (frontToe) vw(shot(c, 'Contact (dashed line: front toe at the trophy)', [Ref(frontToe, 'v'), Ref(P(c, H.w), 'v'), Gap({ x: frontToe.x, y: P(c, H.w).y }, P(c, H.w), `${r(front, 2)}× torso`)]));
   // 7 Trunk at contact
   const lean = Math.atan2(dir * (sho(c).x - hip(c).x), hip(c).y - sho(c).y) * 180 / Math.PI;
   add('lean', 'Body lean into court at contact', r(lean), '°', lean >= 0 && lean <= 25 ? 'good' : 'ok',
     lean >= 0 && lean <= 25 ? 'Body moving up and into the court.' : lean < 0 ? 'Leaning back at contact. Drive up and forward into the ball.' : 'Leaning far forward. Check balance and toss position.',
     'Contact', 'Trunk angle from vertical. Positive = leaning into the court.');
+  vw(shot(c, 'Contact', [Ref(hip(c), 'v'), Ln(hip(c), sho(c), deg(lean))]));
   } else {
   // Behind / front views: shoulder tilt at trophy and where contact is sideways
   const tilt = (P(t, H.s).y - P(t, T.s).y) / LL[t];
@@ -262,19 +285,23 @@ export function analyze(raw, opts) {
     !Number.isFinite(tilt) ? 'na' : tilt >= 0.25 ? 'good' : tilt >= 0.1 ? 'ok' : 'work',
     tilt >= 0.25 ? 'Tossing shoulder well above the hitting shoulder. Good upward tilt.' : tilt >= 0.1 ? 'Some tilt. Let the tossing shoulder rise more towards the ball.' : 'Shoulders are nearly level at the trophy. Tilt up: tossing shoulder high, hitting shoulder low.',
     'Trophy', 'How much higher the tossing shoulder is than the hitting shoulder, in torso lengths. Starter target: 0.25 or more.');
+  vw(shot(t, 'Trophy', [Ref(P(t, H.s), 'h'), Ln(P(t, T.s), P(t, H.s), `${r(tilt, 2)}× torso`)]));
   const lat = (R ? 1 : -1) * (view === 'back' ? 1 : -1) * (P(c, H.w).x - P(c, 'nose').x) / LL[c];
   add('lat', 'Contact sideways from head', r(lat, 2), '× torso', 'info',
     'Positive = out to the hitting-arm side, 0 = over the head. Slice serves are usually further out, kick serves closer to or over the head.',
     'Contact', 'Hitting hand left or right of the nose at contact, in torso lengths.');
+  vw(shot(c, 'Contact', [Ref(P(c, 'nose'), 'v'), Gap({ x: P(c, 'nose').x, y: P(c, H.w).y }, P(c, H.w), `${r(lat, 2)}× torso`)]));
   // Toss placement: tossing hand at its peak, left/right of the head
   if (tp >= 0) {
     const tl = (R ? 1 : -1) * (view === 'back' ? 1 : -1) * (P(tp, T.w).x - P(tp, 'nose').x) / LL[tp];
     add('tossx', 'Toss hand sideways from head', r(tl, 2), '× torso', 'info',
       'Positive = towards the hitting-arm side. Compare across serves: a toss that wanders shows up here. The ball itself isn’t tracked.',
       'Toss', 'Tossing hand left or right of the nose at its highest point, in torso lengths.');
+    vw(shot(tp, 'Toss arm at its highest', [Ref(P(tp, 'nose'), 'v'), Gap({ x: P(tp, 'nose').x, y: P(tp, T.w).y }, P(tp, T.w), `${r(tl, 2)}× torso`)]));
   }
   // Head still: does the head drop towards the shoulders just after contact?
-  const headUp = i => { const e = mid(P(i, 'lear'), P(i, 'rear')), h = { x: (e.x + P(i, 'nose').x) / 2, y: (e.y + P(i, 'nose').y) / 2 }; return (sho(i).y - h.y) / LL[i]; };
+  const headPt = i => { const e = mid(P(i, 'lear'), P(i, 'rear')); return { x: (e.x + P(i, 'nose').x) / 2, y: (e.y + P(i, 'nose').y) / 2 }; };
+  const headUp = i => (sho(i).y - headPt(i).y) / LL[i];
   const ca = inRange(c + 1, c + frames(0.12)).pop();
   if (ca != null) {
     const drop = headUp(ca) - headUp(c);
@@ -282,6 +309,7 @@ export function analyze(raw, opts) {
       drop >= -0.08 ? 'good' : drop >= -0.15 ? 'ok' : 'work',
       drop >= -0.08 ? 'Head stays up through contact.' : drop >= -0.15 ? 'Head starts to drop just after contact. Keep it up a moment longer.' : 'Head pulls down right after contact. Keep the eyes up on the contact point.',
       'Contact', 'Change in head height above the shoulders in the ~0.1 s after contact. Negative = head dropping.');
+    vw(shot(c, 'Contact', [Ref(sho(c), 'h'), Gap({ x: headPt(c).x, y: sho(c).y }, headPt(c), 'Head'), Pt(headPt(c))]), shot(ca, 'About 0.1 s later', [Ref(sho(ca), 'h'), Gap({ x: headPt(ca).x, y: sho(ca).y }, headPt(ca), `${r(drop, 2)}× torso change`), Pt(headPt(ca))]));
   }
   // Balance on landing: sideways lean of the trunk
   if (l >= 0) {
@@ -289,6 +317,7 @@ export function analyze(raw, opts) {
     add('balance', 'Balance on landing (sideways lean)', r(sl), '°', sl <= 12 ? 'good' : sl <= 20 ? 'ok' : 'work',
       sl <= 12 ? 'Lands balanced, trunk upright.' : sl <= 20 ? 'Some sideways lean on landing.' : 'Falling off to the side on landing. Check the toss position and stay tall through contact.',
       'Finish', 'How far the trunk leans sideways at touchdown. Starter target: 12° or less.');
+    vw(shot(l, 'Landing', [Ref(hip(l), 'v'), Ln(hip(l), sho(l), deg(sl))]));
   }
   // From behind: stance and body turn, from the 3D estimate
   if (view === 'back' && has3) {
@@ -304,21 +333,29 @@ export function analyze(raw, opts) {
     add('stance', 'Stance angle at the start', r(stance), '°', 'info',
       stance < 20 ? 'Feet lined up almost along the baseline (very closed, McEnroe-like).' : stance <= 50 ? 'Feet angled between the baseline and the net (neutral).' : 'Feet pointing more towards the net (open).',
       'Stance', '0° = feet in a line along the baseline, 90° = feet in a line pointing at the net. From the 3D estimate (about ±15–20°). Film from directly behind.');
+    const sm = sw.length ? sw[sw.length >> 1] : st0;
+    const heels = i => [P(i, T.s === 'ls' ? 'lheel' : 'rheel'), P(i, T.s === 'ls' ? 'rheel' : 'lheel')];
+    vw(top(shot(sm, 'Start position (angle measured in 3D)', [Ln(...heels(sm), deg(stance))]), [{ label: 'Feet', a: wrap(feet0), col: 'feet' }]));
     const shT = at(shoP, t), hpT = at(hipP, t);
     add('shturn', 'Shoulder turn at trophy', r(wrap(shT)), '°', 'info',
       `0° = square to the net, 90° = side-on, more than 90° = turned past side-on, back to the net. Turned ${r(wrap(shT - sho0))}° from the start position.`,
       'Turn', 'Direction of the shoulder line at the trophy, from the 3D estimate (about ±15–20°). Assumes the camera is directly behind.');
+    vw(top(shot(t, 'Trophy (angle measured in 3D)', [Ln(P(t, T.s), P(t, H.s), `Shoulders ${deg(wrap(shT))}`)]), [{ label: 'Shoulders', a: wrap(shT) }, { label: 'At start', a: wrap(sho0), col: 'dim' }]));
     add('shfeet', 'Shoulders vs stance line', r(wrap(shT - feet0)), '°', 'info',
       'How far the shoulder line is turned compared with the line of the feet. Positive = turned further than the feet. Camera angle cancels out of this one.',
       'Turn', 'Shoulder line at trophy minus feet line at the start.');
+    vw(shot(sm, 'Start: line of the feet', [Ln(...heels(sm), 'Feet')]), top(shot(t, 'Trophy: line of the shoulders', [Ln(P(t, T.s), P(t, H.s), `Shoulders ${deg(wrap(shT - feet0))}`)]), [{ label: 'Feet', a: wrap(feet0), col: 'feet' }, { label: 'Shoulders', a: wrap(shT) }]));
     add('hipturn', 'Hip turn at trophy', r(wrap(hpT)), '°', 'info',
       '0° = square to the net, 90° = side-on.', 'Turn', 'Direction of the hip line at the trophy, from the 3D estimate (about ±15–20°).');
+    vw(top(shot(t, 'Trophy (angle measured in 3D)', [Ln(P(t, T.h), P(t, H.h), `Hips ${deg(wrap(hpT))}`, 'hip')]), [{ label: 'Hips', a: wrap(hpT), col: 'hip' }]));
     const seps = inRange(t, c).map(i => wrap(shoP(i) - hipP(i))).filter(Number.isFinite);
     const sep = seps.length ? median(seps.slice().sort((a, b) => b - a).slice(0, 3)) : NaN; // near the biggest, ignoring one-frame spikes
     add('sep', 'Hip–shoulder separation', r(sep), '°',
       !Number.isFinite(sep) ? 'na' : sep >= 15 ? 'good' : sep >= 5 ? 'ok' : 'work',
       sep >= 15 ? 'Shoulders stay turned while the hips start to open. Good stretch.' : sep >= 5 ? 'Some separation. Let the hips lead the shoulders more.' : 'Hips and shoulders turn together. Let the hips start opening while the shoulders stay back.',
       'Turn', 'Largest gap between shoulder turn and hip turn from trophy to contact. Starter target: 15° or more. Camera angle cancels out.');
+    const sepI = argBest(inRange(t, c), i => wrap(shoP(i) - hipP(i)), (a, b) => a > b);
+    vw(top(shot(sepI, 'Most separation (measured in 3D)', [Ln(P(sepI, T.s), P(sepI, H.s), 'Shoulders'), Ln(P(sepI, T.h), P(sepI, H.h), 'Hips', 'hip')]), [{ label: 'Shoulders', a: wrap(at(shoP, sepI, 1)) }, { label: 'Hips', a: wrap(at(hipP, sepI, 1)), col: 'hip' }]));
   }
   }
   // 8 Kinetic chain
@@ -339,6 +376,7 @@ export function analyze(raw, opts) {
     blurred ? `The arm was too blurred to track in ${Math.round(100 * gap / tot)}% of frames around contact, so the timing can’t be trusted. Higher slow-motion or brighter light helps.` : ordered ? 'Legs, trunk, upper arm, then forearm reach top speed in sequence. Treat as a rough guide only.' : `${firstBad || 'Sequence unclear'}. Not a reliable verdict yet: one camera can’t see the trunk rotating, only leaning.`,
     'Rhythm', `${side ? '' : 'Rough guide only from this view: the arm turns towards and away from the camera. '}Top turning speed vs contact: ${peaks.map(p => `${p.name} ${p.ms ?? '–'} ms`).join(', ')}. At ${Math.round(fps * slow)} fps, each frame is ${Math.round(dtMs)} ms.`);
   add('tempo', 'Trophy to contact', Math.round((c - t) * dtMs), 'ms', 'info', 'Shown for reference. Track it across serves for rhythm.', 'Rhythm', 'Time from the trophy position to contact.');
+  vw(shot(t, 'Trophy'), shot(c, 'Contact'));
   // 9 Landing
   let landPos = NaN;
   if (side && l >= 0) {
@@ -349,10 +387,12 @@ export function analyze(raw, opts) {
       landFoot === 'toss' ? 'good' : 'ok',
       landFoot === 'toss' ? 'Lands on the front foot, as expected.' : 'Lands on the back foot first. Usually the front foot lands first. Side-on video can mix up left and right feet, so check this on the video.',
       'Finish', 'Which foot touches down first after contact.');
+    vw(shot(l, 'Touchdown', [Pt(P(l, lf.a), 'Lands')]));
     add('landpos', 'Landing into the court', r(landPos, 2), '× torso',
       !Number.isFinite(landPos) ? 'na' : landPos > 0 ? 'good' : 'work',
       landPos > 0 ? 'Lands inside, ahead of the starting position.' : 'Lands behind the starting position. Drive forward into the court.',
       'Finish', 'Landing foot ahead of the front toe at trophy. Needs a still camera.');
+    if (frontToe) vw(shot(l, 'Touchdown (dashed line: front toe at the trophy)', [Ref(frontToe, 'v'), Pt(P(l, lf.a), 'Lands'), Gap({ x: frontToe.x, y: P(l, lf.a).y }, P(l, lf.a), `${r(landPos, 2)}× torso`)]));
   }
 
   const series = F.map((f, i) => f ? { i, knee: knee(i), wrist: (hip(i).y - P(i, H.w).y) / LL[i] } : null);
