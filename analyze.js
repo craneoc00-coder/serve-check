@@ -55,8 +55,12 @@ export function unswap(frames) {
 }
 const medFilt = (arr, w = 3) => arr.map((v, i) => { if (!Number.isFinite(v)) return v; const s = []; for (let k = i - w; k <= i + w; k++) if (Number.isFinite(arr[k])) s.push(arr[k]); s.sort((a, b) => a - b); return s[s.length >> 1]; });
 
-export function analyze(raw, opts) {
+export function analyze(raw0, opts) {
   const fps = opts.fps || 30, slow = opts.slow || 1, R = opts.hand !== 'L';
+  // Undo camera movement (pan / hand-held): positions become "where on court", not "where in the picture"
+  const cam = (opts.cam || []).slice(); let lastC = { x: 0, y: 0 };
+  for (let i = 0; i < raw0.length; i++) { if (cam[i]) lastC = cam[i]; else cam[i] = lastC; }
+  const raw = raw0.map((f, i) => f ? f.map(q => ({ ...q, x: q.x + cam[i].x, y: q.y + cam[i].y })) : f);
   const view = opts.view || 'side', side = view === 'side';
   // Drop glitch frames. Body size is compared with nearby frames (so camera zoom is fine),
   // limbs that suddenly grow far longer than usual mean a bad fit, and so do hips/knees jumping further than a body can move.
@@ -197,7 +201,8 @@ export function analyze(raw, opts) {
   const r = (v, p = 0) => Number.isFinite(v) ? +v.toFixed(p) : null;
   // Frames to show when a check is tapped, with what was measured drawn on them (points in video pixels)
   const xy = q => q && Number.isFinite(q.x) ? { x: +q.x.toFixed(1), y: +q.y.toFixed(1) } : null;
-  const shot = (f, cap, anns = []) => f >= 0 && F[f] ? { f, cap, pts: F[f].map(xy), anns: anns.filter(a => a && a.a) } : null;
+  const toPic = (q, f) => q ? { ...q, x: q.x - cam[f].x, y: q.y - cam[f].y } : q; // back to picture position for drawing
+  const shot = (f, cap, anns = []) => f >= 0 && F[f] ? { f, cap, pts: F[f].map(q => xy(toPic(q, f))), anns: anns.filter(a => a && a.a).map(a => ({ ...a, a: toPic(a.a, f), b: toPic(a.b, f), c: toPic(a.c, f) })) } : null;
   const vw = (...shots) => { M[M.length - 1].views = shots.filter(Boolean); };
   const top = (sh, lines) => { if (sh) sh.top = lines.filter(l => Number.isFinite(l.a)).map(l => ({ ...l, a: Math.round(l.a) })); return sh; }; // bird's-eye diagram of 3D line directions
   const An = (i, a, b, c, text) => ({ k: 'angle', a: xy(P(i, a)), b: xy(P(i, b)), c: xy(P(i, c)), text });
@@ -227,13 +232,15 @@ export function analyze(raw, opts) {
     if (hIdx >= 0) { const sd = sideOf(hIdx, 'shk'); vw(shot(hIdx, 'Deepest hip bend', [An(hIdx, sd + 's', sd + 'h', sd + 'k', deg(hb))])); }
   }
   // 2 Leg drive
-  const drive = (hip(kIdx >= 0 ? kIdx : t).y - hip(c).y) / LL[c];
+  // From the hips' lowest point before contact (the knees can bottom out after the hips start rising)
+  const hLow = argBest(inRange(t0, c - 1), i => hip(i).y, (a, b) => a > b);
+  const drive = (hip(hLow >= 0 ? hLow : t).y - hip(c).y) / LL[c];
   add('drive', 'Leg drive (hip rise)', r(drive, 2), '× torso',
     drive >= 0.2 ? 'good' : drive >= 0.1 ? 'ok' : 'work',
     drive >= 0.2 ? 'Strong push up into the ball.' : drive >= 0.1 ? 'Some drive. Push up harder from the bent knees.' : 'Little upward drive. Push up from the legs into contact.',
-    'Legs', 'How far the hips rise from the deepest knee bend to contact, in torso lengths. Needs a still camera. Starter target: 0.2 or more.');
-  { const k0 = kIdx >= 0 ? kIdx : t, h0 = hip(k0), hc = hip(c);
-    vw(shot(k0, 'Deepest knee bend', [Pt(h0, 'Hips'), Ref(h0, 'h')]), shot(c, 'Contact', [Ref({ x: hc.x, y: h0.y }, 'h'), Gap({ x: hc.x, y: h0.y }, hc, `${r(drive, 2)}× torso`), Pt(hc, 'Hips')])); }
+    'Legs', 'How far the hips rise from their lowest point to contact, in torso lengths. Starter target: 0.2 or more.');
+  { const k0 = hLow >= 0 ? hLow : t, h0 = hip(k0), hc = hip(c);
+    vw(shot(k0, 'Hips at their lowest', [Pt(h0, 'Hips'), Ref(h0, 'h')]), shot(c, 'Contact', [Ref({ x: hc.x, y: h0.y }, 'h'), Gap({ x: hc.x, y: h0.y }, hc, `${r(drive, 2)}× torso`), Pt(hc, 'Hips')])); }
   // 3 Toss arm
   const tE = tp >= 0 ? elbowT(tp) : NaN;
   add('toss', 'Tossing arm straight', r(tE), '°',
@@ -268,14 +275,14 @@ export function analyze(raw, opts) {
   // 6 Contact in front
   const front = frontToe ? dir * (P(c, H.w).x - frontToe.x) / LL[c] : NaN;
   add('front', 'Contact in front of front foot', r(front, 2), '× torso',
-    !Number.isFinite(front) ? 'na' : front > 1 ? 'ok' : front >= 0.1 ? 'good' : front >= -0.1 ? 'ok' : 'work',
-    !Number.isFinite(front) ? 'Front foot not visible.' : front > 1 ? 'Very far in front. Check the toss isn’t too far forward.' : front >= 0.1 ? 'Contact is in front, into the court.' : front >= -0.1 ? 'Contact is about level with the front foot. Toss slightly more into the court.' : 'Contact is behind the front foot. Toss further into the court.',
-    'Contact', 'Hitting hand ahead of the front toe (at trophy) along the serve direction. Starter target: 0.1–1.0.');
+    !Number.isFinite(front) ? 'na' : front > 1.6 ? 'ok' : front >= 0.1 ? 'good' : front >= -0.1 ? 'ok' : 'work',
+    !Number.isFinite(front) ? 'Front foot not visible.' : front > 1.6 ? 'Very far in front. Check the toss isn’t too far forward.' : front >= 0.1 ? 'Contact is in front, into the court.' : front >= -0.1 ? 'Contact is about level with the front foot. Toss slightly more into the court.' : 'Contact is behind the front foot. Toss further into the court.',
+    'Contact', 'Hitting hand ahead of the front toe (at trophy) along the serve direction. Starter target: 0.1–1.6.');
   if (frontToe) vw(shot(c, 'Contact (dashed line: front toe at the trophy)', [Ref(frontToe, 'v'), Ref(P(c, H.w), 'v'), Gap({ x: frontToe.x, y: P(c, H.w).y }, P(c, H.w), `${r(front, 2)}× torso`)]));
   // 7 Trunk at contact
   const lean = Math.atan2(dir * (sho(c).x - hip(c).x), hip(c).y - sho(c).y) * 180 / Math.PI;
-  add('lean', 'Body lean into court at contact', r(lean), '°', lean >= 0 && lean <= 25 ? 'good' : 'ok',
-    lean >= 0 && lean <= 25 ? 'Body moving up and into the court.' : lean < 0 ? 'Leaning back at contact. Drive up and forward into the ball.' : 'Leaning far forward. Check balance and toss position.',
+  add('lean', 'Body lean into court at contact', r(lean), '°', lean >= 0 && lean <= 30 ? 'good' : 'ok',
+    lean >= 0 && lean <= 30 ? 'Body moving up and into the court.' : lean < 0 ? 'Leaning back at contact. Drive up and forward into the ball.' : 'Leaning far forward. Check balance and toss position.',
     'Contact', 'Trunk angle from vertical. Positive = leaning into the court.');
   vw(shot(c, 'Contact', [Ref(hip(c), 'v'), Ln(hip(c), sho(c), deg(lean))]));
   } else {
@@ -392,7 +399,7 @@ export function analyze(raw, opts) {
       !Number.isFinite(landPos) ? 'na' : landPos > 0 ? 'good' : 'work',
       landPos > 0 ? 'Lands inside, ahead of the starting position.' : 'Lands behind the starting position. Drive forward into the court.',
       'Finish', 'Landing foot ahead of the front toe at trophy. Needs a still camera.');
-    if (frontToe) vw(shot(l, 'Touchdown (dashed line: front toe at the trophy)', [Ref(frontToe, 'v'), Pt(P(l, lf.a), 'Lands'), Gap({ x: frontToe.x, y: P(l, lf.a).y }, P(l, lf.a), `${r(landPos, 2)}× torso`)]));
+    if (frontToe) vw(shot(l, 'Touchdown (dashed line: front toe at the trophy)', [Ref(frontToe, 'v'), Pt(P(l, lf.a)), Gap({ x: frontToe.x, y: P(l, lf.a).y }, P(l, lf.a), `${r(landPos, 2)}× torso`)]));
   }
 
   const series = F.map((f, i) => f ? { i, knee: knee(i), wrist: (hip(i).y - P(i, H.w).y) / LL[i] } : null);
