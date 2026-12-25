@@ -89,3 +89,68 @@ export async function decodeFrames(buf, { start, end, fps, n, maxSide = 960, onF
   if (decErr) throw decErr;
   return { width: upW, height: upH };
 }
+
+// Reads what the phone recorded: playback frame rate, and (when the phone wrote it) the capture
+// frame rate of a slow-motion clip. Android writes "com.android.capture.fps" (e.g. 240 for a 1/8× clip
+// that plays back at 30). Returns { playFps, captureFps, slow } — fields are null when unknown.
+export function videoInfo(buf) {
+  const u8 = new Uint8Array(buf), dv = new DataView(buf), n = u8.length;
+  const str = (o, len) => String.fromCharCode(...u8.subarray(o, o + len));
+  // walk boxes; descend into containers that can hold what we need
+  const CONT = { moov: 8, trak: 8, mdia: 8, minf: 8, stbl: 8, udta: 8, meta: 8 };
+  let keys = null, ilst = null, stts = [], mdhd = [];
+  const walk = (start, end, depth) => {
+    let o = start;
+    while (o + 8 <= end && depth < 8) {
+      let size = dv.getUint32(o); const type = str(o + 4, 4); let hdr = 8;
+      if (size === 1 && o + 16 <= end) { size = Number(dv.getBigUint64(o + 8)); hdr = 16; } else if (size === 0) size = end - o;
+      if (size < hdr || o + size > end) break;
+      if (type === 'keys') keys = [o + hdr, o + size];
+      else if (type === 'ilst') ilst = [o + hdr, o + size];
+      else if (type === 'stts') stts.push(o + hdr);
+      else if (type === 'mdhd') mdhd.push(o + hdr);
+      if (type in CONT) {
+        // 'meta' may be a full box (4 bytes version/flags) or not; detect by checking the next child's type
+        let s = o + hdr;
+        if (type === 'meta' && !/^[a-z]{4}$/i.test(str(s + 4, 4))) s += 4;
+        walk(s, o + size, depth + 1);
+      }
+      o += size;
+    }
+  };
+  try { walk(0, n, 0); } catch (e) {}
+  let captureFps = null;
+  try {
+    if (keys && ilst) {
+      const names = []; let o = keys[0] + 8; const cnt = dv.getUint32(keys[0] + 4);
+      for (let i = 0; i < cnt && o + 8 <= keys[1]; i++) { const ks = dv.getUint32(o); names.push(str(o + 8, ks - 8)); o += ks; }
+      const want = names.findIndex(k => /capture\.fps|capturefps|framerate/i.test(k)) + 1;
+      if (want > 0) {
+        let p = ilst[0];
+        while (p + 8 <= ilst[1]) {
+          const sz = dv.getUint32(p), idx = dv.getUint32(p + 4);
+          if (idx === want) {
+            const d = p + 8, dtype = dv.getUint32(d + 8) & 0xffffff, val = d + 16; // 'data' box: size, 'data', type, locale, value
+            captureFps = dtype === 23 ? dv.getFloat32(val) : dtype === 24 ? dv.getFloat64(val) : parseFloat(str(val, sz - 24));
+            break;
+          }
+          if (sz < 8) break; p += sz;
+        }
+      }
+    }
+  } catch (e) {}
+  // playback frame rate of the first video-like track: sample count / duration from stts + mdhd
+  let playFps = null;
+  try {
+    for (let k = 0; k < stts.length && k < mdhd.length; k++) {
+      const m = mdhd[k], ver = u8[m], timescale = dv.getUint32(m + (ver === 1 ? 20 : 12));
+      const s = stts[k], cnt = dv.getUint32(s + 4); let frames = 0, dur = 0;
+      for (let i = 0; i < cnt; i++) { const c = dv.getUint32(s + 8 + i * 8), d = dv.getUint32(s + 12 + i * 8); frames += c; dur += c * d; }
+      const f = frames / (dur / timescale);
+      if (f > 5 && f < 1000 && frames > 10) { playFps = f; break; } // audio tracks have huge "frame" rates; skip them
+    }
+  } catch (e) {}
+  let slow = null;
+  if (captureFps && playFps) { const r = captureFps / playFps; slow = [1, 2, 4, 8, 16].reduce((a, b) => Math.abs(b - r) < Math.abs(a - r) ? b : a); }
+  return { playFps: playFps ? +playFps.toFixed(2) : null, captureFps: captureFps ? Math.round(captureFps) : null, slow };
+}

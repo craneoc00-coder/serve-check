@@ -70,13 +70,14 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <input type="file" id="file" accept="video/*,.mp4,.mov,.m4v,.webm" hidden>
     <div class="row">
       <label class="f">Hitting hand<select id="hand"><option value="R">Right-handed</option><option value="L">Left-handed</option></select></label>
-      <label class="f">Frames per second to check<select id="fps"><option value="30">30 (fast)</option><option value="60">60 (more detail)</option></select></label>
+      <label class="f">Frames per second to check<select id="fps"><option value="auto">Match the video (recommended)</option><option value="30">30</option><option value="60">60 (more detail)</option></select></label>
     </div>
     <div class="row">
       <label class="f">Camera view<select id="view"><option value="side">Side-on (from the side fence)</option><option value="back">From behind the server</option><option value="front">From the front (other end)</option></select></label>
     </div>
     <div class="row">
-      <label class="f">Slow-motion clip?<select id="slow"><option value="1">No, real speed</option><option value="4">Yes, 4× slow (120 fps)</option><option value="8">Yes, 8× slow (240 fps)</option></select></label>
+      <label class="f">Slow-motion clip?<select id="slow"><option value="1">No, real speed</option><option value="2">Yes, 2× slow (60 fps)</option><option value="4">Yes, 4× slow (120 fps)</option><option value="8">Yes, 8× slow (240 fps)</option></select></label>
+      <div id="speedinfo" class="tip" style="flex-basis:100%"></div>
     </div>
     <div class="trim" id="trimtxt">Trim: whole clip</div>
     <div class="row">
@@ -86,7 +87,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <button class="go" id="go" disabled>Analyse serve</button>
     <div class="prog"><i id="bar"></i></div>
     <div id="status">Page didn’t start. Open it from its https link, not from the downloaded file.</div>
-    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 14)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
+    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 15)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
     <div id="lostfile">The page reloaded. <label for="file">Choose the video again</label> to see the snapshots.</div>
     <p class="tip">Film on a tripod, not handheld. Tip: drag the video to just before the toss and tap “Set start here”, then just after landing for the end. Shorter clips analyse faster.</p>
   </div>
@@ -207,7 +208,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 
 <script type="module">
 import { analyze, IDX, BONES } from './analyze.js';
-import { canDecode, decodeFrames } from './decode.js';
+import { canDecode, decodeFrames, videoInfo } from './decode.js';
 {
 const $ = id => document.getElementById(id);
 addEventListener('error', e => { const s = $('status'); if (s) s.textContent = 'Error: ' + e.message; const d = document.getElementById('diaglog'); if (d) d.textContent += 'page error: ' + e.message + '\n'; });
@@ -227,7 +228,7 @@ const fmt = t => (Math.round(t * 100) / 100).toFixed(2) + ' s';
 const dlog = m => { const el = $('diaglog'); if (el) el.textContent += `${(performance.now() / 1000).toFixed(1)}s  ${m}\n`; };
 dlog(`page started · ${navigator.userAgent.replace(/^Mozilla\/5.0 /, '').slice(0, 90)}`);
 $('diagcopy').onclick = async () => { try { await navigator.clipboard.writeText($('diaglog').textContent); $('diagcopy').textContent = 'Copied'; } catch (e) { $('diagcopy').textContent = 'Copy blocked: take a screenshot'; } };
-let curFile = null, curBuf = null, thumbs = [], thumbPending = 0;
+let curFile = null, curBuf = null, vinfo = {}, thumbs = [], thumbPending = 0;
 // Small copies of each analysed frame, so snapshots and the scrubber show exactly the frame the skeleton came from
 const tcv = document.createElement('canvas'), tctx = tcv.getContext('2d');
 // ---- Camera movement: compare each frame's background (player blanked out) with the previous one ----
@@ -281,6 +282,11 @@ $('file').addEventListener('change', async e => {
   curFile = f; curBuf = null; vid.crossOrigin = 'anonymous';
   // Copy the video into memory so the phone can't take the file away halfway through
   if (f.size < 600e6) { try { status('Opening video…'); curBuf = await f.arrayBuffer(); dlog('copied into memory'); } catch (err) { dlog('could not copy into memory: ' + (err.message || err)); } }
+  // Read the recording speed the phone wrote into the file, and set the slow-motion choice to match
+  vinfo = {}; try { if (curBuf) vinfo = videoInfo(curBuf); } catch (err) {}
+  dlog(`file: plays at ${vinfo.playFps || '?'} fps, recorded at ${vinfo.captureFps || '?'} fps`);
+  if (vinfo.slow) { $('slow').value = String(vinfo.slow); $('speedinfo').textContent = `Read from the video: recorded at ${vinfo.captureFps} fps, plays at ${Math.round(vinfo.playFps)} fps, so ${vinfo.slow === 1 ? 'real speed' : vinfo.slow + '× slow-motion'}.`; }
+  else $('speedinfo').textContent = 'This video doesn’t say how it was recorded. Set the slow-motion option yourself.';
   vid.src = URL.createObjectURL(curBuf ? new Blob([curBuf], { type: f.type || 'video/mp4' }) : f); vid.load();
   $('empty').style.display = 'none'; $('lostfile').style.display = 'none';
   status(`Loading ${f.name} (${(f.size / 1e6).toFixed(0)} MB)…`);
@@ -404,7 +410,8 @@ $('go').onclick = async () => {
   try { await vid.play(); vid.pause(); } catch (e) {}
   busy = true; $('go').textContent = 'Stop'; frames = []; thumbs = []; cam = []; res = null; $('report').style.display = 'none';
   try {
-    const fps = +$('fps').value, n = Math.max(2, Math.floor((B - A) * fps)), W = vid.videoWidth, H = vid.videoHeight;
+    // 'Match the video' checks every real frame once (up to 60 a second)
+    const fps = $('fps').value === 'auto' ? Math.min(60, Math.round(vinfo.playFps || 30)) : +$('fps').value, n = Math.max(2, Math.floor((B - A) * fps)), W = vid.videoWidth, H = vid.videoHeight;
     const dec = canDecode() && curBuf ? [['GPU', 'decode'], ['CPU', 'decode']] : [];
     if (!dec.length) dlog(canDecode() ? 'reading frames by jumping (video not in memory)' : 'this browser has no video decoder access; reading frames by jumping');
     const tries = location.hash === '#cpu' ? [['CPU', 'decode'], ['CPU', 'canvas']] : [...dec, ['GPU', 'canvas'], ['GPU', 'video'], ['CPU', 'canvas'], ['CPU', 'video']];
