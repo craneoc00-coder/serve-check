@@ -73,6 +73,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
       <label class="f">Frames per second to check<select id="fps"><option value="auto">Match the video (recommended)</option><option value="30">30</option><option value="60">60 (more detail)</option></select></label>
     </div>
     <div class="row">
+      <label class="f">Accuracy<select id="model"><option value="full">Standard (faster)</option><option value="heavy">High (slower, 30 MB download)</option></select></label>
       <label class="f">Camera view<select id="view"><option value="side">Side-on (from the side fence)</option><option value="back">From behind the server</option><option value="front">From the front (other end)</option></select></label>
     </div>
     <div class="row">
@@ -87,7 +88,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <button class="go" id="go" disabled>Analyse serve</button>
     <div class="prog"><i id="bar"></i></div>
     <div id="status">Page didn’t start. Open it from its https link, not from the downloaded file.</div>
-    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 15)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
+    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 16)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
     <div id="lostfile">The page reloaded. <label for="file">Choose the video again</label> to see the snapshots.</div>
     <p class="tip">Film on a tripod, not handheld. Tip: drag the video to just before the toss and tap “Set start here”, then just after landing for the end. Shorter clips analyse faster.</p>
   </div>
@@ -165,6 +166,21 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 .base th{color:var(--mute);font-weight:500}
 @media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal}.stack td:empty{display:none}}
 </style>
+<style>
+.v3d{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
+.v3d canvas{display:block;width:100%;height:min(70vh,520px);background:#0a1626;border-radius:10px;touch-action:none;cursor:grab}
+.v3d .row{margin-top:10px}
+.v3d .ph{display:flex;gap:6px;flex-wrap:wrap}
+.v3d .ph button{flex:1 1 70px;min-height:40px;font-size:14px}
+</style>
+  <h3 class="h3">3D view</h3>
+  <div class="v3d">
+    <canvas id="c3d" aria-label="3D skeleton of the serve. Drag to turn it."></canvas>
+    <div class="row"><button class="sec" id="p3d" style="flex:0 0 90px">Play</button><input type="range" id="s3d" min="0" max="0" value="0" aria-label="Frame" style="flex:1;accent-color:var(--court)"><span id="t3d" class="tip" style="flex:0 0 auto"></span></div>
+    <div class="ph" id="ph3d"></div>
+    <p class="tip">Drag to turn the figure. It's the model's 3D estimate from one camera, so depth is approximate (about ±10–20°). Yellow = hitting arm.</p>
+  </div>
+
   <h3 class="h3">Baseline and coach notes</h3>
   <div class="base">
     <div class="row">
@@ -207,8 +223,9 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 <script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
 
 <script type="module">
-import { analyze, IDX, BONES } from './analyze.js';
+import { analyze, estimateSlow, IDX, BONES } from './analyze.js';
 import { canDecode, decodeFrames, videoInfo } from './decode.js';
+import { selectServer } from './track.js';
 {
 const $ = id => document.getElementById(id);
 addEventListener('error', e => { const s = $('status'); if (s) s.textContent = 'Error: ' + e.message; const d = document.getElementById('diaglog'); if (d) d.textContent += 'page error: ' + e.message + '\n'; });
@@ -228,19 +245,22 @@ const fmt = t => (Math.round(t * 100) / 100).toFixed(2) + ' s';
 const dlog = m => { const el = $('diaglog'); if (el) el.textContent += `${(performance.now() / 1000).toFixed(1)}s  ${m}\n`; };
 dlog(`page started · ${navigator.userAgent.replace(/^Mozilla\/5.0 /, '').slice(0, 90)}`);
 $('diagcopy').onclick = async () => { try { await navigator.clipboard.writeText($('diaglog').textContent); $('diagcopy').textContent = 'Copied'; } catch (e) { $('diagcopy').textContent = 'Copy blocked: take a screenshot'; } };
-let curFile = null, curBuf = null, vinfo = {}, thumbs = [], thumbPending = 0;
+// VIDEO mode smooths the skeleton over time, which lags behind a fast swing at real speed.
+// IMAGE mode treats every frame on its own: no lag, a little slower. Used when frames are far apart in real time.
+let poseMode = 'VIDEO';
+let curFile = null, curBuf = null, vinfo = {}, allP = [], scanFps = 30, askResolve = null, thumbs = [], thumbPending = 0;
 // Small copies of each analysed frame, so snapshots and the scrubber show exactly the frame the skeleton came from
 const tcv = document.createElement('canvas'), tctx = tcv.getContext('2d');
 // ---- Camera movement: compare each frame's background (player blanked out) with the previous one ----
 // so a panning or hand-held camera doesn't make the player look like they moved.
 const CW = 160, gcv = document.createElement('canvas'), gcx = gcv.getContext('2d', { willReadFrequently: true });
 let cam = [];
-function grayMask(cv, p, W) {
+function grayMask(cv, people, W) {
   const ch = Math.max(16, Math.round(CW * cv.height / cv.width));
   gcv.width = CW; gcv.height = ch; gcx.drawImage(cv, 0, 0, CW, ch);
   const d = gcx.getImageData(0, 0, CW, ch).data, N = CW * ch, g = new Uint8Array(N), m = new Uint8Array(N).fill(1);
   for (let i = 0, j = 0; i < N; i++, j += 4) g[i] = (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) >> 8;
-  if (p) {
+  for (const p of (people || [])) {
     const s = CW / W, xs = p.map(q => q.x * s), ys = p.map(q => q.y * s);
     let x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
     const px = (x1 - x0) * 0.6 + 6, py = (y1 - y0) * 0.3 + 6; // generous: racket, ball, shadow
@@ -313,26 +333,32 @@ $('setB').onclick = () => { B = Math.max(vid.currentTime, A + 0.3); updTrim(); }
 // ---------- model ----------
 let modelBuf = null, PL = null, engine = '';
 const engines = {};
+// Two pose models: standard (9 MB) and high accuracy (30 MB, about 2–3× slower). Each is loaded once.
+const MODELS = { full: { url: MODEL_URL, mb: 9.4 }, heavy: { url: MODEL_URL.replace(/pose_landmarker_full/g, 'pose_landmarker_heavy'), mb: 30.7 } };
+const modelBufs = {};
 async function getModel(want) {
-  if (engines[want]) { engine = want; return engines[want]; }
-  if (!modelBuf) {
-    status('Loading the pose model (9 MB, first time only)…');
-    const r = await fetch(MODEL_URL);
+  const mk = $('model').value === 'heavy' ? 'heavy' : 'full', key = want + '|' + mk + '|' + poseMode;
+  if (engines[key]) { engine = want; return engines[key]; }
+  if (!modelBufs[mk]) {
+    const M = MODELS[mk];
+    status(`Loading the pose model (${Math.round(M.mb)} MB, first time only)…`);
+    const r = await fetch(M.url);
     if (!r.ok) throw new Error('Model download failed');
-    const total = +r.headers.get('Content-Length') || 9398198, rd = r.body.getReader(), parts = []; let got = 0;
+    const total = +r.headers.get('Content-Length') || M.mb * 1e6, rd = r.body.getReader(), parts = []; let got = 0;
     for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); got += value.length; bar(got / total * 0.5); status(`Loading the pose model… ${(got / 1e6).toFixed(1)} of ${(total / 1e6).toFixed(1)} MB`); }
-    modelBuf = new Uint8Array(got); let o = 0; for (const p of parts) { modelBuf.set(p, o); o += p.length; }
+    const buf = new Uint8Array(got); let o = 0; for (const p of parts) { buf.set(p, o); o += p.length; }
+    modelBufs[mk] = buf;
   }
+  modelBuf = modelBufs[mk];
   if (!PL) {
     try { ({ PoseLandmarker: PL } = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs')); }
     catch (e) { throw new Error('Could not download the pose library. Check your internet connection and try again'); }
   }
   const fileset = { wasmLoaderPath: WASM + '/vision_wasm_internal.js', wasmBinaryPath: WASM + '/vision_wasm_internal.wasm' };
   status(`Starting the pose model (${want === 'GPU' ? 'graphics chip' : 'processor'})…`);
-  const opt = d => ({ baseOptions: { modelAssetBuffer: modelBuf, delegate: d }, runningMode: 'VIDEO', numPoses: 3, minPoseDetectionConfidence: 0.4, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4 });
-  try { engines[want] = await PL.createFromOptions(fileset, opt(want)); engine = want; }
-  catch (e) { if (want === 'CPU') throw e; engines.CPU = engines.CPU || await PL.createFromOptions(fileset, opt('CPU')); engine = 'CPU'; return engines.CPU; }
-  return engines[want];
+  const opt = d => ({ baseOptions: { modelAssetBuffer: modelBuf, delegate: d }, runningMode: poseMode, numPoses: 3, minPoseDetectionConfidence: 0.4, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4 });
+  try { engines[key] = await PL.createFromOptions(fileset, opt(want)); engine = want; return engines[key]; }
+  catch (e) { if (want === 'CPU') throw e; const ck = 'CPU|' + mk + '|' + poseMode; engines[ck] = engines[ck] || await PL.createFromOptions(fileset, opt('CPU')); engine = 'CPU'; return engines[ck]; }
 }
 
 // ---------- seeking ----------
@@ -345,10 +371,12 @@ const seek = t => new Promise(res => {
 
 // pick the server: largest person first, then follow the nearest one
 let lastHip = null;
+// Everyone the model found in a frame: 2D points in pixels plus the rough 3D estimate (metres, centred on the hips)
+const toPts = (poses, W, H, world) => (poses || []).map((p, k) => p.map((q, j) => { const o = { x: +(q.x * W).toFixed(1), y: +(q.y * H).toFixed(1), v: +(q.visibility ?? 1).toFixed(2) }, w = world && world[k] && world[k][j]; if (w) { o.wx = +w.x.toFixed(4); o.wy = +w.y.toFixed(4); o.wz = +w.z.toFixed(4); } return o; }));
+// Live preview only: follow one person while scanning. The real choice is made afterwards from everyone found.
 function pick(poses, W, H, world) {
   if (!poses || !poses.length) return null;
-  // 2D points in pixels, plus the model's rough 3D estimate (metres, centred on the hips) where available
-  const pts = poses.map((p, k) => p.map((q, j) => { const o = { x: q.x * W, y: q.y * H, v: q.visibility ?? 1 }, w = world && world[k] && world[k][j]; if (w) { o.wx = w.x; o.wy = w.y; o.wz = w.z; } return o; }));
+  const pts = toPts(poses, W, H, world);
   const hipOf = p => ({ x: (p[23].x + p[24].x) / 2, y: (p[23].y + p[24].y) / 2 });
   const size = p => { const ys = p.map(q => q.y); return Math.max(...ys) - Math.min(...ys); };
   let best = pts[0];
@@ -365,9 +393,10 @@ async function scan(model, fps, n, W, H, t0, src, label) {
     try {
       await decodeFrames(curBuf, { start: A, end: B, fps, n, log: dlog, shouldStop: () => !busy || giveUp, onFrame: (cv, k) => {
         tsBase += 34;
-        const r = model.detectForVideo(cv, tsBase);
+        const r = poseMode === 'IMAGE' ? model.detect(cv) : model.detectForVideo(cv, tsBase);
+        const all = toPts(r.landmarks, W, H, r.worldLandmarks); allP[k] = all;
         const p = pick(r.landmarks, W, H, r.worldLandmarks); out[k] = p; if (p) found++; done++;
-        try { const gm = grayMask(cv, p, W), q = W / CW; if (prevG) { const [dx, dy] = bgShift(prevG, gm); cx -= dx * q; cy -= dy * q; } prevG = gm; cam[k] = { x: Math.round(cx * 10) / 10, y: Math.round(cy * 10) / 10 }; } catch (e) {}
+        try { const gm = grayMask(cv, all, W), q = W / CW; if (prevG) { const [dx, dy] = bgShift(prevG, gm); cx -= dx * q; cy -= dy * q; } prevG = gm; cam[k] = { x: Math.round(cx * 10) / 10, y: Math.round(cy * 10) / 10 }; } catch (e) {}
         const ts = Math.min(1, 540 / Math.max(cv.width, cv.height)); tcv.width = Math.round(cv.width * ts); tcv.height = Math.round(cv.height * ts);
         tctx.drawImage(cv, 0, 0, tcv.width, tcv.height); thumbPending++; tcv.toBlob(b => { thumbs[k] = b; thumbPending--; }, 'image/jpeg', 0.75);
         if (done === 15 && found === 0) giveUp = true;
@@ -384,8 +413,9 @@ async function scan(model, fps, n, W, H, t0, src, label) {
     let input = vid, r;
     try {
       if (src === 'canvas') { grab.width = W; grab.height = H; gctx.drawImage(vid, 0, 0, W, H); input = grab; }
-      r = model.detectForVideo(input, tsBase);
+      r = poseMode === 'IMAGE' ? model.detect(input) : model.detectForVideo(input, tsBase);
     } catch (e) { dlog(`${engine}/${src}: ${e.message || e}`); return { out, found, failed: true, err: String(e.message || e) }; }
+    allP[out.length] = toPts(r.landmarks, W, H, r.worldLandmarks);
     const p = pick(r.landmarks, W, H, r.worldLandmarks); out.push(p); if (p) found++;
     // If nothing at all is found early on, this engine or input isn't working on this phone: give up so the next one can try
     if (i === 14 && found === 0) return { out, found, failed: true };
@@ -408,12 +438,15 @@ async function reloadVideo() {
 $('go').onclick = async () => {
   if (busy) { busy = false; return; }
   try { await vid.play(); vid.pause(); } catch (e) {}
-  busy = true; $('go').textContent = 'Stop'; frames = []; thumbs = []; cam = []; res = null; $('report').style.display = 'none';
+  busy = true; $('go').textContent = 'Stop'; frames = []; thumbs = []; cam = []; allP = []; res = null; $('report').style.display = 'none';
   try {
     // 'Match the video' checks every real frame once (up to 60 a second)
     const fps = $('fps').value === 'auto' ? Math.min(60, Math.round(vinfo.playFps || 30)) : +$('fps').value, n = Math.max(2, Math.floor((B - A) * fps)), W = vid.videoWidth, H = vid.videoHeight;
     const dec = canDecode() && curBuf ? [['GPU', 'decode'], ['CPU', 'decode']] : [];
     if (!dec.length) dlog(canDecode() ? 'reading frames by jumping (video not in memory)' : 'this browser has no video decoder access; reading frames by jumping');
+    scanFps = fps;
+    // real time between checked frames: at real speed (~33 ms) the smoothing lag matters; in slow-mo (4–8 ms) it doesn't
+    poseMode = location.hash.includes('image') ? 'IMAGE' : 'VIDEO'; // tested: frame-by-frame gave the same skeletons, so keep the faster video mode
     const tries = location.hash === '#cpu' ? [['CPU', 'decode'], ['CPU', 'canvas']] : [...dec, ['GPU', 'canvas'], ['GPU', 'video'], ['CPU', 'canvas'], ['CPU', 'video']];
     let decodeBroken = false;
     let s = null, t0 = 0, used = '', reloaded = false, tried = new Set();
@@ -432,13 +465,20 @@ $('go').onclick = async () => {
       if (s.err && /taint|cross-origin|insecure|security/i.test(s.err) && !reloaded) { reloaded = true; await reloadVideo(); tried.clear(); k = -1; }
     }
     if (!busy) { status('Stopped.'); return; }
-    frames = s.out;
+    // Choose the server from everyone found; ask only if two people both look like they're serving
+    let sel = selectServer(allP, null, { view: $('view').value });
+    dlog(`people tracked: ${sel.candidates.length}; chosen score ${sel.candidates[0] ? sel.candidates[0].score.toFixed(2) : '-'}${sel.candidates[1] ? ', next ' + sel.candidates[1].score.toFixed(2) : ''}`);
+    if (sel.ambiguous && location.hash !== '#cpu') { const ch = await askServer(sel); sel = selectServer(allP, ch, { view: $('view').value }); dlog(`you chose person ${ch + 1}`); }
+    frames = sel.frames.some(Boolean) ? sel.frames : s.out;
+    window.__dbg = { allP, cam, A, fps };
     for (let w = 0; thumbPending > 0 && w < 150; w++) await new Promise(r => setTimeout(r, 20)); // let the last snapshots finish saving
     if (s.failed) { status(s.err ? `This phone wouldn’t let the page read the video’s frames (${s.err}). Open “Diagnostics” below and send a screenshot to Claude.` : `The pose model found no person in this video on this phone (${used}). Try another clip, or tell Claude this message.`); $('diag').open = true; return; }
     res = analyze(frames, { fps, hand: $('hand').value, slow: +$('slow').value, view: $('view').value, cam });
     { const cs = cam.filter(Boolean); if (cs.length) dlog(`camera moved up to ${Math.round(Math.max(...cs.map(c => Math.abs(c.x))))} px sideways, ${Math.round(Math.max(...cs.map(c => Math.abs(c.y))))} px up/down`); }
     if (res.error) { status(`${res.error} (Person seen in ${s.found} of ${n} frames, ${used}.)`); res = null; return; }
     res.A = A; res.fpsS = fps; res.cam = cam; bar(1);
+    // No speed tag in the file: compare the chosen setting with what the movement suggests (a hint only)
+    if (!vinfo.slow) { try { const e = estimateSlow(frames, { fps, hand: $('hand').value, view: $('view').value, cam }); const chosen = +$('slow').value; dlog(`speed estimate from movement: ${e.slow}× (gravity ${e.gravity}, rhythm ${e.rhythm})`); if (e.slow && e.slow !== chosen) res.warnings.unshift(`The movement looks more like ${e.slow === 1 ? 'real speed' : 'about ' + e.slow + '× slow-motion'}, but the setting is ${chosen === 1 ? 'real speed' : chosen + '× slow-motion'}. This is only a rough estimate. If the setting is wrong, change it and analyse again.`); } catch (er) {} }
     status(`Done: ${n} frames in ${Math.round((performance.now() - t0) / 1000)} s · person seen in ${s.found} · ${used}`);
     render(); try { sessionStorage.setItem('serveLast', JSON.stringify({ res, frames, W, H, name: $('file').files[0]?.name })); } catch (e) {}
   } catch (e) { console.log(e); status('Something went wrong: ' + (e.message || e) + '. Try the 30 fps setting or a shorter trim.'); }
@@ -520,10 +560,78 @@ function render() {
     const go = e => { if (e.target.closest('details')) return; openViewer(+el.dataset.i); };
     el.addEventListener('click', go); el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(e); } });
   });
-  drawChart(); drawKeys(); baseline();
+  drawChart(); drawKeys(); baseline(); setup3d();
   $('save').disabled = false; $('save').textContent = 'Save to player baseline'; $('basemsg').textContent = '';
 }
 const chartRO = new ResizeObserver(() => res && drawChart()); chartRO.observe($('chart'));
+// ---------- 3D view: replay the model's 3D skeleton estimate; drag to turn ----------
+let v3 = { yaw: -0.6, pitch: 0.25, i: 0, play: null, list: [] };
+function setup3d() {
+  const has = frames.some(f => f && f[0].wx !== undefined);
+  document.querySelector('.v3d').parentElement && (document.querySelector('.v3d').style.display = has ? '' : 'none');
+  document.querySelector('.v3d').previousElementSibling.style.display = has ? '' : 'none';
+  if (!has) return;
+  // frames to replay: from a little before the toss to the landing (or end)
+  const P = res.phases, a = Math.max(0, (P.toss >= 0 ? P.toss : P.trophy) - Math.round(res.fpsS * 0.3)), b = Math.min(frames.length - 1, (P.landing >= 0 ? P.landing : P.contact) + Math.round(res.fpsS * 0.5));
+  v3.list = []; for (let k = a; k <= b; k++) if (frames[k] && frames[k][0].wx !== undefined) v3.list.push(k);
+  $('s3d').max = v3.list.length - 1; v3.i = Math.max(0, v3.list.indexOf(P.contact)); $('s3d').value = v3.i;
+  const marks = [['Trophy', P.trophy], ['Drop', P.drop], ['Contact', P.contact], ['Landing', P.landing]].filter(([, f]) => f >= 0);
+  $('ph3d').innerHTML = marks.map(([n, f]) => `<button class="sec" data-f="${f}">${n}</button>`).join('');
+  $('ph3d').querySelectorAll('button').forEach(b => b.onclick = () => { stop3d(); const j = v3.list.findIndex(k => k >= +b.dataset.f); if (j >= 0) { v3.i = j; $('s3d').value = j; draw3d(); } });
+  draw3d();
+}
+const stop3d = () => { if (v3.play) { clearInterval(v3.play); v3.play = null; $('p3d').textContent = 'Play'; } };
+$('p3d').onclick = () => {
+  if (v3.play) return stop3d();
+  $('p3d').textContent = 'Pause';
+  // play at a quarter of real speed so the movement is easy to follow
+  const ms = Math.max(16, 1000 / (res.fpsS * (res.slow || 1)) * 4);
+  v3.play = setInterval(() => { v3.i = (v3.i + 1) % v3.list.length; $('s3d').value = v3.i; draw3d(); }, ms);
+};
+$('s3d').oninput = e => { stop3d(); v3.i = +e.target.value; draw3d(); };
+{
+  const cv = $('c3d'); let drag = null;
+  cv.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY, yaw: v3.yaw, pitch: v3.pitch }; cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener('pointermove', e => { if (!drag) return; v3.yaw = drag.yaw + (e.clientX - drag.x) / 120; v3.pitch = Math.max(-1.2, Math.min(1.2, drag.pitch + (e.clientY - drag.y) / 160)); draw3d(); });
+  cv.addEventListener('pointerup', () => { drag = null; });
+  new ResizeObserver(() => res && v3.list.length && draw3d()).observe(cv);
+}
+function draw3d() {
+  const cv = $('c3d'), W = cv.clientWidth * devicePixelRatio, H = cv.clientHeight * devicePixelRatio;
+  if (!W || !v3.list.length) return;
+  cv.width = W; cv.height = H; const c = cv.getContext('2d');
+  c.fillStyle = '#0a1626'; c.fillRect(0, 0, W, H);
+  const k = v3.list[v3.i], f = frames[k];
+  // world points: metres, centred on the hips, y down. Put the feet on the floor (lowest point of this frame).
+  const floor = Math.max(...[27, 28, 29, 30, 31, 32].map(j => f[j].wy));
+  const cy = Math.cos(v3.yaw), sy = Math.sin(v3.yaw), cp = Math.cos(v3.pitch), sp = Math.sin(v3.pitch);
+  const S = Math.min(W, H) / 2.6, dist = 4;
+  const proj = (x, y, z) => { // rotate around vertical axis, then tilt; simple perspective
+    const x1 = x * cy - z * sy, z1 = x * sy + z * cy;
+    const y1 = y * cp - z1 * sp, z2 = y * sp + z1 * cp;
+    const s = S * dist / (dist + z2); return [W / 2 + x1 * s, H * 0.55 + y1 * s, z2];
+  };
+  // floor grid, 0.5 m squares
+  c.strokeStyle = 'rgba(255,255,255,.12)'; c.lineWidth = devicePixelRatio;
+  for (let g = -1.5; g <= 1.5001; g += 0.5) {
+    let a = proj(g, floor, -1.5), b = proj(g, floor, 1.5); c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke();
+    a = proj(-1.5, floor, g); b = proj(1.5, floor, g); c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke();
+  }
+  const pts = f.map(q => proj(q.wx, q.wy, q.wz));
+  // bones, far ones first
+  const hand = $('hand').value === 'R' ? [12, 14, 16] : [11, 13, 15];
+  const bones = BONES.map(([a, b]) => ({ a, b, z: (pts[a][2] + pts[b][2]) / 2 })).sort((p, q) => q.z - p.z);
+  for (const { a, b } of bones) {
+    const hit = hand.includes(a) && hand.includes(b);
+    c.strokeStyle = hit ? '#d9f24a' : 'rgba(255,255,255,.9)'; c.lineWidth = (hit ? 6 : 4) * devicePixelRatio; c.lineCap = 'round';
+    c.beginPath(); c.moveTo(pts[a][0], pts[a][1]); c.lineTo(pts[b][0], pts[b][1]); c.stroke();
+  }
+  // head
+  const hd = pts[0]; c.fillStyle = '#d9f24a'; c.beginPath(); c.arc(hd[0], hd[1], 7 * devicePixelRatio, 0, 7); c.fill();
+  const P = res.phases, name = k === P.trophy ? 'Trophy' : k === P.drop ? 'Racket drop' : k === P.contact ? 'Contact' : k === P.landing ? 'Landing' : '';
+  $('t3d').textContent = `${fmt(k / res.fpsS)}${name ? ' · ' + name : ''}`;
+}
+
 function drawChart() {
   const svg = $('chart'), W = svg.clientWidth || 600, H = 220, pad = 28, S = res.series, n = S.length;
   const X = i => pad + (W - pad * 2) * i / Math.max(1, n - 1);
@@ -542,6 +650,29 @@ $('scrub').oninput = e => show(+e.target.value);
 $('prev').onclick = () => show(cur - 1); $('next').onclick = () => show(cur + 1);
 vid.addEventListener('seeked', () => { if (res && !busy) { const i = Math.round((vid.currentTime - res.A) * res.fpsS); if (i >= 0 && i < frames.length) { drawPose(frames[i]); $('scrub').value = i; cur = i; } else ctx.clearRect(0, 0, ov.width, ov.height); } });
 
+// ---------- "which one is serving?" (only when it's unclear) ----------
+function askServer(sel) {
+  return new Promise(async resolve => {
+    askResolve = i => { askResolve = null; $('vprev').style.display = $('vnext').style.display = ''; resolve(i); };
+    const top = sel.candidates.slice(0, 3);
+    $('vtitle').textContent = 'Which one is serving?';
+    $('vval').innerHTML = '<em>Tap the player to analyse</em>';
+    $('vcue').textContent = 'More than one person moved like a server, so the app needs you to choose.';
+    $('vshots').innerHTML = top.map((c, i) => `<figure><button class="sec" data-c="${i}" style="width:100%;padding:0;height:auto;border-radius:12px;overflow:hidden"><canvas></canvas></button><figcaption>Person ${i + 1}</figcaption></figure>`).join('');
+    $('vprev').style.display = $('vnext').style.display = 'none';
+    $('viewer').classList.add('on');
+    const cvs = [...$('vshots').querySelectorAll('canvas')];
+    for (let i = 0; i < top.length; i++) {
+      const c = top[i], b = c.box, ph = b.y1 - b.y0, pad = ph * 0.25, im = await frameImage(c.kShow);
+      const x0 = Math.max(0, b.x0 - pad), y0 = Math.max(0, b.y0 - pad), w = (b.x1 - b.x0) + 2 * pad, hh = ph + 2 * pad;
+      const cv = cvs[i]; cv.width = 300; cv.height = Math.round(300 * hh / w); const g = cv.getContext('2d');
+      g.fillStyle = '#0a1626'; g.fillRect(0, 0, cv.width, cv.height);
+      if (im) g.drawImage(im.src, x0 * im.q, y0 * im.q, w * im.q, hh * im.q, 0, 0, cv.width, cv.height);
+    }
+    $('vshots').querySelectorAll('button[data-c]').forEach(bt => bt.onclick = () => { $('viewer').classList.remove('on'); askResolve && askResolve(+bt.dataset.c); });
+  });
+}
+
 // ---------- check viewer: the frame(s) a check was measured on, with the measurement drawn ----------
 let vIdx = -1;
 const tapList = () => res ? res.metrics.map((m, i) => m.views && m.views.length ? i : -1).filter(i => i >= 0) : [];
@@ -549,7 +680,7 @@ async function frameImage(f) {
   const img = await getThumb(f);
   if (img) return { src: img, q: img.width / vid.videoWidth };
   if (!vid.src) return null;
-  await seek(res.A + f / res.fpsS); return { src: vid, q: 1 };
+  await seek((res ? res.A : A) + f / (res ? res.fpsS : scanFps)); return { src: vid, q: 1 };
 }
 function drawAnns(c, anns, X, Y, s, W, H) {
   const lw = Math.max(2.5, W / 160), fs = Math.round(Math.max(13, W / 26));
@@ -638,7 +769,7 @@ async function openViewer(i) {
   const cvs = [...$('vshots').querySelectorAll('canvas')];
   for (let j = 0; j < cvs.length; j++) { if (vIdx !== i) return; await drawShot(cvs[j], m.views[j]); }
 }
-const closeViewer = () => { $('viewer').classList.remove('on'); document.body.style.overflow = ''; vIdx = -1; };
+const closeViewer = () => { $('viewer').classList.remove('on'); document.body.style.overflow = ''; vIdx = -1; if (askResolve) askResolve(0); };
 $('vclose').onclick = closeViewer;
 $('viewer').addEventListener('click', e => { if (e.target.id === 'viewer') closeViewer(); });
 const stepViewer = dlt => { const list = tapList(), k = list.indexOf(vIdx); const n2 = list[k + dlt]; if (n2 != null) openViewer(n2); };
@@ -675,6 +806,6 @@ status('Choose a video to begin.');
 try { const s = JSON.parse(sessionStorage.getItem('serveLast') || 'null'); if (s && s.res) { res = s.res; frames = s.frames; render(); $('lostfile').style.display = 'block'; status('Previous result restored.'); } } catch (e) {}
 }
 </script>
-<script type="module">const h=self.claude?.hot,$=i=>document.getElementById(i),v=e=>/checkbox|radio/.test(e.type)?e.checked:e.value,was={},t={},L=new Promise(r=>addEventListener('DOMContentLoaded',r)).then(()=>document.querySelectorAll('#hand,#fps,#slow,#view,#player,#notes').forEach(e=>{if(/^[cr]|-o/.test(e.type)||!/[^a-z](file|select-m.*|pass(wd|words?|code|phrase|port)?|pwd|[a-z]*(secret|token)|(api|private)[\W_]*keys?|cc(n.*)?|(credit|debit)?card(n.*)?|cv[vc]|security[\W_]*(code|num.*)|ssn|iban|pin(code)?|t?otp|(account|routing)[\W_]*n(um(ber)?|o)|one-time)[^a-z]/i.test(['',e.type,e.id,e.name,e.autocomplete,e.ariaLabel,e.placeholder,e.labels?.[0]?.textContent,''].join().replace(/[A-Z]+/g,c=>' '+c)))was[e.id]=v(e)}));let n=0;for(const x of['keydown','pointerdown'])addEventListener(x,e=>e.isTrusted&&(n=0),true);addEventListener('input',e=>{t[e.target.id]=1;h?.snapshot(()=>({_:Object.keys(t).filter(i=>i in was&&$(i)).map(i=>[i,was[i],v($(i))]),n:n+1}))},true);h?.ready(async d=>{await L;if((n=d.n|0)<9)d._?.forEach(([i,a,b])=>{const e=$(i),c=e&&v(e);if(e&&was[i]===a&&c!==b)if(b===!!b)e.click();else if(e.value=b,e.value!==b)e.value=c;else for(const x of['input','change'])e.dispatchEvent(new Event(x,{bubbles:true}))})})</script>
+<script type="module">const h=self.claude?.hot,$=i=>document.getElementById(i),v=e=>/checkbox|radio/.test(e.type)?e.checked:e.value,was={},t={},L=new Promise(r=>addEventListener('DOMContentLoaded',r)).then(()=>document.querySelectorAll('#hand,#fps,#slow,#view,#model,#player,#notes').forEach(e=>{if(/^[cr]|-o/.test(e.type)||!/[^a-z](file|select-m.*|pass(wd|words?|code|phrase|port)?|pwd|[a-z]*(secret|token)|(api|private)[\W_]*keys?|cc(n.*)?|(credit|debit)?card(n.*)?|cv[vc]|security[\W_]*(code|num.*)|ssn|iban|pin(code)?|t?otp|(account|routing)[\W_]*n(um(ber)?|o)|one-time)[^a-z]/i.test(['',e.type,e.id,e.name,e.autocomplete,e.ariaLabel,e.placeholder,e.labels?.[0]?.textContent,''].join().replace(/[A-Z]+/g,c=>' '+c)))was[e.id]=v(e)}));let n=0;for(const x of['keydown','pointerdown'])addEventListener(x,e=>e.isTrusted&&(n=0),true);addEventListener('input',e=>{t[e.target.id]=1;h?.snapshot(()=>({_:Object.keys(t).filter(i=>i in was&&$(i)).map(i=>[i,was[i],v($(i))]),n:n+1}))},true);h?.ready(async d=>{await L;if((n=d.n|0)<9)d._?.forEach(([i,a,b])=>{const e=$(i),c=e&&v(e);if(e&&was[i]===a&&c!==b)if(b===!!b)e.click();else if(e.value=b,e.value!==b)e.value=c;else for(const x of['input','change'])e.dispatchEvent(new Event(x,{bubbles:true}))})})</script>
 </body>
 </html>

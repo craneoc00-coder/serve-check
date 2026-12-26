@@ -102,6 +102,7 @@ export function analyze(raw0, opts) {
   const argBest = (idx, fn, better) => { let bi = -1, bv = NaN; for (const i of idx) { const v = fn(i); if (Number.isFinite(v) && (bi < 0 || better(v, bv))) { bi = i; bv = v; } } return bi; };
 
   const L = median(valid.map(i => dist(sho(i), hip(i))));
+  if (1000 / (fps * slow) > 12) warnings.push('Real-speed clip: the racket arm is a blur for the few frames around contact, so arm extension, contact height and contact position are rough. Film in slow-motion (4× or 8×) for those.');
   const LL0 = i => dist(sho(i), hip(i)) || L;
   if (!(L > 0)) return { error: 'Could not measure the body. Make sure the shoulders and hips are visible.' };
   // Body size around each frame, so a zooming camera doesn't change the numbers
@@ -148,21 +149,27 @@ export function analyze(raw0, opts) {
   // Toss peak: tossing wrist highest in the 2 s before contact
   const tp = argBest(inRange(c - frames(2), c), i => P(i, T.w).y - P(i, T.s).y, (a, b) => a < b);
   // Trophy: tossing arm at its highest. Knee bend: deepest bend from trophy until just before contact.
-  // Trophy: deepest knee bend after the toss peaks (legs loaded, toss arm up, racket up behind)
   let t0 = tp;
   if (t0 < 0) { t0 = Math.max(0, c - frames(0.6)); warnings.push('Tossing arm not clear, so the trophy position is estimated.'); }
+  // Deepest knee bend: between the toss and just before contact (its own check; not the trophy)
   const kIdx = argBest(inRange(t0, c - Math.max(1, frames(0.2))), knee, (a, b) => a < b);
   if (kIdx < 0) warnings.push('Knees not clearly visible.');
-  const t = kIdx >= 0 ? kIdx : t0;
   // Racket drop: hitting hand lowest behind the back between trophy and contact
   // The racket head falls behind the back while the elbow rises, so the hand is NOT at its lowest here.
   // Deepest drop = forearm pointing most steeply down (hand below elbow) while the elbow is up near shoulder height.
   const fDown = i => { const e = P(i, H.e), w = P(i, H.w), len = dist(e, w); return len > 0 ? (w.y - e.y) / len : NaN; };
   const elbowUpAt = i => (P(i, H.s).y - P(i, H.e).y) / LL[i];
-  const dWin = inRange(t, c - 1);
+  const dWin = inRange(t0, c - 1);
   let d = argBest(dWin.filter(i => elbowUpAt(i) >= -0.15), fDown, (a, b) => a > b);
   if (d < 0) d = argBest(dWin, fDown, (a, b) => a > b);
-  if (d < 0) d = t;
+  if (d < 0) d = t0;
+  // Trophy: the classic photo moment, tossing arm fully up. Taken as the end of the toss arm's top plateau
+  // (last frame it is still within 10% of its peak height). The toss arm moves slowly, so this is stable at any speed.
+  let t = t0;
+  if (tp >= 0) {
+    const tossH = i => (P(i, T.s).y - P(i, T.w).y) / LL0(i), peak = tossH(tp);
+    for (const i of inRange(tp, d)) { if (tossH(i) >= peak - 0.1 * Math.abs(peak) - 0.05) t = i; else break; }
+  }
   // Landing: first touchdown after contact = a foot that has come down and stopped moving down
   const after = inRange(c + 1, c + frames(0.8));
   const lastValid = valid[valid.length - 1];
@@ -404,4 +411,45 @@ export function analyze(raw0, opts) {
 
   const series = F.map((f, i) => f ? { i, knee: knee(i), wrist: (hip(i).y - P(i, H.w).y) / LL[i] } : null);
   return { view, L, dir, phases: { toss: tp, trophy: t, knee: kIdx, drop: d, contact: c, landing: l }, metrics: M, series, warnings, peaks, n, fps, slow };
+}
+
+// Estimate the slow-motion factor from the movement, for files that don't say how they were recorded.
+// Two clues: (1) after contact the player falls under gravity, so the hips' downward acceleration (in torso
+// lengths per frame², torso ≈ 0.5 m) tells how fast real time runs; (2) toss-up to contact takes roughly 0.55 s.
+// Returns { slow: 1|2|4|8, gravity, rhythm, agree } (null fields when a clue isn't available).
+export function estimateSlow(raw, opts) {
+  const fps = opts.fps || 30, opts4 = { ...opts, slow: 4 };
+  const r = analyze(raw, opts4);
+  if (r.error || !r.phases) return { slow: null };
+  const cam = (opts.cam || []).slice(); let lc = { x: 0, y: 0 };
+  for (let i = 0; i < raw.length; i++) { if (cam[i]) lc = cam[i]; else cam[i] = lc; }
+  const F = raw.map((f, i) => f ? f.map(q => ({ ...q, x: q.x + cam[i].x, y: q.y + cam[i].y })) : null);
+  const hipY = i => F[i] ? (F[i][23].y + F[i][24].y) / 2 : NaN;
+  const tor = median(F.map(f => f ? dist(mid(f[11], f[12]), mid(f[23], f[24])) : NaN));
+  const { contact: c, landing: l, toss: tp, trophy: t } = r.phases;
+  let gravity = null;
+  // falling part of the flight: from the hips' highest point after contact down to touchdown
+  const end = l >= 0 ? l : Math.min(raw.length - 1, c + 4 * fps);
+  let apex = -1, best = Infinity;
+  for (let i = c; i <= end; i++) if (Number.isFinite(hipY(i)) && hipY(i) < best) { best = hipY(i); apex = i; }
+  if (apex >= 0 && end - apex >= 4) {
+    // least-squares parabola y = a t² + b t + c over the fall
+    const xs = [], ys = [];
+    for (let i = apex; i <= end; i++) if (Number.isFinite(hipY(i))) { xs.push(i - apex); ys.push(hipY(i)); }
+    if (xs.length >= 4) {
+      const n = xs.length, S = k => xs.reduce((s, x) => s + x ** k, 0), Sy = k => xs.reduce((s, x, j) => s + x ** k * ys[j], 0);
+      const M = [[S(4), S(3), S(2)], [S(3), S(2), S(1)], [S(2), S(1), n]], v = [Sy(2), Sy(1), Sy(0)];
+      const det = m => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+      const D = det(M), Ma = [[v[0], M[0][1], M[0][2]], [v[1], M[1][1], M[1][2]], [v[2], M[2][1], M[2][2]]];
+      const a = det(Ma) / D; // px per frame², positive = accelerating downwards
+      if (a > 0 && tor > 0) { const g_frames = a * (0.5 / tor); gravity = Math.sqrt(9.81 / (g_frames * fps * fps)); }
+    }
+  }
+  // rhythm: toss arm at its top to contact ≈ 0.55 s of real time
+  const t1 = tp >= 0 ? tp : t;
+  const rhythm = c > t1 ? (c - t1) / fps / 0.55 : null;
+  const snap = x => x == null || !Number.isFinite(x) ? null : [1, 2, 4, 8].reduce((p, q) => Math.abs(Math.log(q / x)) < Math.abs(Math.log(p / x)) ? q : p);
+  const sg = snap(gravity), sr = snap(rhythm);
+  const slow = sg && sr ? (sg === sr ? sg : snap(Math.sqrt(gravity * rhythm))) : (sg || sr);
+  return { slow, gravity: gravity && +gravity.toFixed(2), rhythm: rhythm && +rhythm.toFixed(2), agree: sg != null && sg === sr };
 }
