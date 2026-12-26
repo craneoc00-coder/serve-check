@@ -88,7 +88,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <button class="go" id="go" disabled>Analyse serve</button>
     <div class="prog"><i id="bar"></i></div>
     <div id="status">Page didn’t start. Open it from its https link, not from the downloaded file.</div>
-    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 17)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
+    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 18)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
     <div id="lostfile">The page reloaded. <label for="file">Choose the video again</label> to see the snapshots.</div>
     <p class="tip">Film on a tripod, not handheld. Tip: drag the video to just before the toss and tap “Set start here”, then just after landing for the end. Shorter clips analyse faster.</p>
   </div>
@@ -175,10 +175,12 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 </style>
   <h3 class="h3">3D view</h3>
   <div class="v3d">
+    <canvas id="g3d" style="display:none" aria-label="The serve as a figure on a tennis court. Drag to turn, pinch to zoom."></canvas>
     <canvas id="c3d" aria-label="3D skeleton of the serve. Drag to turn it."></canvas>
+    <div class="ph" id="vw3d" style="display:none;margin-top:8px"><button class="sec" data-v="angle">3/4</button><button class="sec" data-v="side">Side</button><button class="sec" data-v="behind">Behind</button><button class="sec" data-v="front">Front</button><button class="sec" data-v="court">Court</button></div>
     <div class="row"><button class="sec" id="p3d" style="flex:0 0 90px">Play</button><input type="range" id="s3d" min="0" max="0" value="0" aria-label="Frame" style="flex:1;accent-color:var(--court)"><span id="t3d" class="tip" style="flex:0 0 auto"></span></div>
     <div class="ph" id="ph3d"></div>
-    <p class="tip">Drag to turn the figure. It's the model's 3D estimate from one camera, so depth is approximate (about ±10–20°). Yellow = hitting arm.</p>
+    <p class="tip" id="tip3d">Drag to turn the figure. It's the model's 3D estimate from one camera, so depth is approximate (about ±10–20°). Yellow = hitting arm.</p>
   </div>
 
   <h3 class="h3">Baseline and coach notes</h3>
@@ -222,6 +224,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 </main>
 <script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
 
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
 <script type="module">
 import { analyze, estimateSlow, IDX, BONES } from './analyze.js';
 import { canDecode, decodeFrames, videoInfo } from './decode.js';
@@ -622,6 +625,22 @@ function setup3d() {
   $('ph3d').innerHTML = marks.map(([n, f]) => `<button class="sec" data-f="${f}">${n}</button>`).join('');
   $('ph3d').querySelectorAll('button').forEach(b => b.onclick = () => { stop3d(); const j = v3.list.findIndex(k => k >= +b.dataset.f); if (j >= 0) { v3.i = j; $('s3d').value = j; draw3d(); } });
   draw3d();
+  courtView(P);
+}
+// The figure on a court (three.js, loaded only when needed). If it can't load, the simple skeleton stays.
+let cv3 = null;
+async function courtView(P) {
+  try {
+    const m = await import('./court3d.js');
+    if (!cv3) {
+      cv3 = m.createCourtView($('g3d'));
+      $('vw3d').querySelectorAll('button').forEach(b => b.onclick = () => cv3.setView(b.dataset.v));
+    }
+    const seq = m.buildSequence(frames, v3.list, { view: res.view, dir: res.dir, hand: $('hand').value, cam: res.cam, contact: P.contact, landing: P.landing, rate: res.fpsS * (res.slow || 1) });
+    $('g3d').style.display = ''; $('vw3d').style.display = ''; $('c3d').style.display = 'none';
+    $('tip3d').textContent = 'Drag to turn, pinch to zoom. Built from the pose model’s 3D estimate from one camera, so depth is approximate. The racket is estimated from the hand, and the yellow line is its path; the yellow ball marks contact.';
+    cv3.load(seq, { hand: $('hand').value, contactIndex: v3.list.indexOf(P.contact), trailFrom: v3.list.findIndex(k => k >= (P.trophy >= 0 ? P.trophy : P.drop)), i: v3.i });
+  } catch (e) { console.warn('3D court view unavailable', e); $('g3d').style.display = 'none'; $('vw3d').style.display = 'none'; $('c3d').style.display = ''; }
 }
 const stop3d = () => { if (v3.play) { clearInterval(v3.play); v3.play = null; $('p3d').textContent = 'Play'; } };
 $('p3d').onclick = () => {
@@ -640,6 +659,10 @@ $('s3d').oninput = e => { stop3d(); v3.i = +e.target.value; draw3d(); };
   new ResizeObserver(() => res && v3.list.length && draw3d()).observe(cv);
 }
 function draw3d() {
+  if (cv3 && $('g3d').style.display !== 'none') {
+    cv3.show(v3.i); const k = v3.list[v3.i], P = res.phases, name = k === P.trophy ? 'Trophy' : k === P.drop ? 'Racket drop' : k === P.contact ? 'Contact' : k === P.landing ? 'Landing' : '';
+    $('t3d').textContent = `${fmt(k / res.fpsS)}${name ? ' · ' + name : ''}`; return;
+  }
   const cv = $('c3d'), W = cv.clientWidth * devicePixelRatio, H = cv.clientHeight * devicePixelRatio;
   if (!W || !v3.list.length) return;
   cv.width = W; cv.height = H; const c = cv.getContext('2d');

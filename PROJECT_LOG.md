@@ -5,10 +5,11 @@ Running record of what's built, what we decided and what we learnt. Newest statu
 Live app: serve-check.vercel.app (repo craneoc00-coder/serve-check, deploys from `main`).
 Owner and coach on the project: Bharath (TTC Gymkhana). Built with Claude.
 
-## Current status (26 Dec 2026, version 17)
+## Current status (26 Dec 2026, version 18)
 
 - Runs entirely in the phone's browser. Nothing is uploaded and no GPU is needed.
 - Files: `index.html` (page, viewer, 3D view, camera and racket capture), `analyze.js` (serve logic, checks, speed estimate), `decode.js` (reads frames in order, and reads speed and frame rate from the file), `track.js` (follows every person and picks the server).
+- New in v18: the 3D view is now a figure on a full-size tennis court (three.js, `court3d.js`), with camera spots (3/4, side, behind, front, whole court), pinch zoom, a racket estimated from the hand, the racket head's path and a contact marker.
 - New in v16–17: auto-pick of the server (asks only if two people both look like serving), a 3D view (rotatable replay of the 3D estimate), the high-accuracy model used automatically for front view, a real-speed warning for contact checks, a speed hint for untagged files, and trophy = end of the toss arm's top.
 - The test set is 27 clips, at `D:\Claude Documents\Serve tester` on Bharath's laptop: 3 players × 3 views × 3 speeds. See "Test set".
 
@@ -55,6 +56,10 @@ Owner and coach on the project: Bharath (TTC Gymkhana). Built with Claude.
 - Pixel clips are HEVC. The phone decodes them, but desktop test browsers may not.
 - Phone video files carry the slow-motion speed, but WhatsApp, editors and iPhones may not. A motion-based estimate is needed as a fallback.
 
+### Decisions (26 Dec, v18)
+- **No two phones at once for now.** Bharath films each angle at a different time, so the multi-angle 3D will be a phase-aligned "typical serve" from separate clips (blends detail; real two-camera 3D stays a later option).
+- **Figure, not a realistic human:** a rounded mannequin is light on a phone and reads the motion clearly.
+
 ### Second round on the 27 clips (26 Dec, v16–17)
 - **Motion blur at real speed** is why contact checks vary on 1× clips: the racket arm is a blur for 2–3 frames and the model guesses (frame-by-frame mode gave the same skeletons, so it isn't smoothing lag). The app warns, and slow-mo is required for contact checks.
 - **Trophy at the deepest knee bend** came too late in slow-mo. The toss-arm top is consistent: front red 0.60 / 0.57 / 0.56 s, white 0.47 / 0.47 / 0.43 s.
@@ -92,7 +97,7 @@ Each group of three is 1×, 4× and 8×; the order varies and the speed tag in t
 3. ~~Speed estimate~~ (hint only; 5/8).
 4. Bharath re-films the back view (4–6 m behind, player filling half the frame), then re-run the full test set.
 5. Racket tracking (motion-based): true racket drop, swing path, racket speed, spin tendency from behind.
-6. ~~3D viewer~~ (done for a single clip, v16). To do: combine side + behind clips of the same player into one phase-aligned 3D "typical serve", once the back view is reliable.
+6. ~~3D viewer~~ (done for a single clip, v16; figure on a court, v18). To do: combine side + behind clips of the same player into one phase-aligned 3D "typical serve", once the back view is reliable.
 7. Later: a close-up grip photo (hand landmarks), a custom racket keypoint model (pronation, grip from video), and other strokes.
 
 ## Version history
@@ -106,3 +111,4 @@ Each group of three is 1×, 4× and 8×; the order varies and the speed tag in t
 - v15: slow-motion speed and frame rate read from the file.
 - v16: auto-pick the server, 3D view, accuracy option, trophy = toss-arm top, real-speed warning, speed hint.
 - v17: high-accuracy model automatic for front view, duplicate/split-track fixes, racket-head capture (not yet used).
+- v18: figure-on-court 3D view. Facing comes from the body's left/right lines at contact (the view only overrides for front/back when they clearly disagree). Jump and travel come from the 2D hip movement; outside the jump (0.3 s before contact to landing) the lowest foot is kept on the floor, because moving towards the camera looks like rising. Falls back to the simple skeleton if three.js can't load.
