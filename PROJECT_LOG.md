@@ -5,22 +5,24 @@ Running record of what's built, what we decided and what we learnt. Newest statu
 Live app: serve-check.vercel.app (repo craneoc00-coder/serve-check, deploys from `main`).
 Owner and coach on the project: Bharath (TTC Gymkhana). Built with Claude.
 
-## Current status (26 Dec 2026, version 15)
+## Current status (26 Dec 2026, version 17)
 
 - Runs entirely in the phone's browser. Nothing is uploaded and no GPU is needed.
-- Files: `index.html` (page, viewer, camera tracking), `analyze.js` (serve logic and checks), `decode.js` (reads frames in order with the phone's video decoder, and reads speed and frame rate from the file).
+- Files: `index.html` (page, viewer, 3D view, camera and racket capture), `analyze.js` (serve logic, checks, speed estimate), `decode.js` (reads frames in order, and reads speed and frame rate from the file), `track.js` (follows every person and picks the server).
+- New in v16–17: auto-pick of the server (asks only if two people both look like serving), a 3D view (rotatable replay of the 3D estimate), the high-accuracy model used automatically for front view, a real-speed warning for contact checks, a speed hint for untagged files, and trophy = end of the toss arm's top.
 - The test set is 27 clips, at `D:\Claude Documents\Serve tester` on Bharath's laptop: 3 players × 3 views × 3 speeds. See "Test set".
 
 ## How it works
 
 1. **Load:** the video is copied into memory, so the phone can't take the file away mid-run. The slow-motion speed and frame rate are read from the file (Android writes `com.android.capture.fps`).
 2. **Frames:** read in order with WebCodecs and mp4box.js, about 10× faster than seeking. Rotated phone video is handled.
-3. **Pose:** MediaPipe Pose Landmarker (full), with 2D points plus a rough 3D estimate. It uses the phone's graphics chip and falls back to the processor.
+3. **Pose:** MediaPipe Pose Landmarker (full; heavy for front view), with 2D points plus a rough 3D estimate, for everyone in the frame. It uses the phone's graphics chip and falls back to the processor.
+3b. **Server choice (track.js):** removes duplicate detections, links people frame to frame into tracks, joins pieces split by the fast swing, and scores each track (on screen, size, a hand well above the head). It asks only if the runner-up is close and also serve-like. A whole-body left/right flip fix runs for front and back views only (it hurt side-on).
 4. **Camera tracking:** compares the background between frames (player masked out) and undoes pans and shake, so positions are on-court rather than in-picture.
 5. **Cleaning:** drops glitch frames (wrong body size, limbs suddenly too long, jumps), fixes left/right leg swaps, and smooths.
 6. **Phases:**
    - Toss: the toss hand at its peak.
-   - Trophy: the deepest knee bend after the toss, at least 0.2 s before contact.
+   - Trophy: the end of the toss arm's top plateau (within 10% of its peak). Deepest knee bend is a separate check.
    - Racket drop: the forearm pointing most steeply down with the elbow up.
    - Contact: the hand's highest point (3D when available) with the toss arm down and a fast follow-through, then the most stretched hip-to-hand moment in the next ~60 ms.
    - Landing: the first foot that comes down and stops at its lowest point.
@@ -53,6 +55,16 @@ Owner and coach on the project: Bharath (TTC Gymkhana). Built with Claude.
 - Pixel clips are HEVC. The phone decodes them, but desktop test browsers may not.
 - Phone video files carry the slow-motion speed, but WhatsApp, editors and iPhones may not. A motion-based estimate is needed as a fallback.
 
+### Second round on the 27 clips (26 Dec, v16–17)
+- **Motion blur at real speed** is why contact checks vary on 1× clips: the racket arm is a blur for 2–3 frames and the model guesses (frame-by-frame mode gave the same skeletons, so it isn't smoothing lag). The app warns, and slow-mo is required for contact checks.
+- **Trophy at the deepest knee bend** came too late in slow-mo. The toss-arm top is consistent: front red 0.60 / 0.57 / 0.56 s, white 0.47 / 0.47 / 0.43 s.
+- **The high-accuracy model on front clips** made arm extension consistent (grey 172 / 176 / 177°, red 164–166°) and racket drop more sensible. It's about 3× slower, so it's automatic for front view only.
+- **Track splitting and duplicate detections** made the same player look like two people (clip 11). Fixed.
+- **The speed estimate from movement** got only 5 of 8 right, so it's a hint only. The file tag is reliable.
+- **Racket from motion:** it finds the head when the racket is away from the body, but gets confused near the torso. Not used in checks yet.
+- **Behind-diagonal "side" clips:** the model sometimes swaps the arms. A toss-arm-first rule to detect mirrored labels is to do.
+- **Back clips:** still mostly failing (small, crowded). Waiting for the re-film.
+
 ### From the 27-clip test (26 Dec)
 - 26 of 27 ran. Side and front: trophy, landing, knee bend and toss arm mostly right, and knee bend repeats across a player's serves.
 - Contact lands a few frames off, so extension and contact height vary between serves. This is fix #1.
@@ -75,12 +87,12 @@ Each group of three is 1×, 4× and 8×; the order varies and the speed tag in t
 
 ## Next steps
 
-1. Contact frame consistency, trophy timing at every speed, and auto-pick the server (ask only if ambiguous).
-2. Front view: a more accurate pose model option plus arm left/right correction.
-3. A motion-based slow-mo estimate for files without the speed tag.
-4. Bharath re-films the back view, then re-run the full test set.
+1. ~~Auto-pick the server~~ (done v16–17). ~~Trophy timing~~ (better; side-on 1× still loose). Contact on real-speed clips can't be fixed (blur): use slow-mo.
+2. ~~Front view high-accuracy model~~ (done, automatic). To do: detect mirrored arm labels with the toss-arm-first rule (mainly behind-diagonal clips).
+3. ~~Speed estimate~~ (hint only; 5/8).
+4. Bharath re-films the back view (4–6 m behind, player filling half the frame), then re-run the full test set.
 5. Racket tracking (motion-based): true racket drop, swing path, racket speed, spin tendency from behind.
-6. A side + behind phase-aligned 3D "typical serve" model and viewer.
+6. ~~3D viewer~~ (done for a single clip, v16). To do: combine side + behind clips of the same player into one phase-aligned 3D "typical serve", once the back view is reliable.
 7. Later: a close-up grip photo (hand landmarks), a custom racket keypoint model (pronation, grip from video), and other strokes.
 
 ## Version history
@@ -92,3 +104,5 @@ Each group of three is 1×, 4× and 8×; the order varies and the speed tag in t
 - v13: tap any check to see its frame, with measurements drawn on it.
 - v14: camera movement tracking, leg drive from the hips' lowest point.
 - v15: slow-motion speed and frame rate read from the file.
+- v16: auto-pick the server, 3D view, accuracy option, trophy = toss-arm top, real-speed warning, speed hint.
+- v17: high-accuracy model automatic for front view, duplicate/split-track fixes, racket-head capture (not yet used).
