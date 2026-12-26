@@ -12,7 +12,9 @@ const boxOf = p => { const xs = p.map(q => q.x), ys = p.map(q => q.y); return { 
 export function buildTracks(allP) {
   const tracks = [];
   for (let k = 0; k < allP.length; k++) {
-    const poses = allP[k] || [];
+    // the model can report the same person twice in a frame: keep one of any pair whose hips nearly coincide
+    const poses = [];
+    for (const p of allP[k] || []) { const T = torsoOf(p) || 1; if (!poses.some(q => dist(hipOf(q), hipOf(p)) < 0.5 * T)) poses.push(p); }
     const used = new Set();
     // candidate pairs (track, pose) sorted by distance, greedy matching
     const pairs = [];
@@ -25,6 +27,29 @@ export function buildTracks(allP) {
     const tUsed = new Set();
     for (const [, ti, pi] of pairs) { if (tUsed.has(ti) || used.has(pi)) continue; tUsed.add(ti); used.add(pi); tracks[ti].poses[k] = poses[pi]; tracks[ti].last = k; }
     poses.forEach((p, pi) => { if (!used.has(pi)) { const t = { poses: [], first: k, last: k }; t.poses[k] = p; tracks.push(t); } });
+  }
+  return mergeTracks(tracks);
+}
+
+// Join pieces of the same person that the linking split apart (fast swing, a few missed frames):
+// a piece that starts after another ends, close to where the other was last seen.
+function mergeTracks(tracks) {
+  let merged = true;
+  while (merged) {
+    merged = false;
+    tracks.sort((a, b) => a.first - b.first);
+    outer: for (let i = 0; i < tracks.length; i++) for (let j = 0; j < tracks.length; j++) {
+      const A = tracks[i], B = tracks[j];
+      if (i === j || B.first <= A.last) continue;
+      const gap = B.first - A.last; if (gap > 45) continue;
+      const pa = A.poses[A.last], pb = B.poses[B.first], T = Math.max(torsoOf(pa), torsoOf(pb)) || 1;
+      const sizeOk = Math.abs(torsoOf(pa) - torsoOf(pb)) < 0.5 * T;
+      if (sizeOk && dist(hipOf(pa), hipOf(pb)) < T * Math.min(3, 0.8 + gap * 0.15)) {
+        // only if no third track is a better continuation sitting in between
+        for (const k of Object.keys(B.poses)) A.poses[k] = B.poses[k];
+        A.last = B.last; tracks.splice(j, 1); merged = true; break outer;
+      }
+    }
   }
   return tracks;
 }

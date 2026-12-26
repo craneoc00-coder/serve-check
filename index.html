@@ -73,7 +73,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
       <label class="f">Frames per second to check<select id="fps"><option value="auto">Match the video (recommended)</option><option value="30">30</option><option value="60">60 (more detail)</option></select></label>
     </div>
     <div class="row">
-      <label class="f">Accuracy<select id="model"><option value="full">Standard (faster)</option><option value="heavy">High (slower, 30 MB download)</option></select></label>
+      <label class="f">Accuracy<select id="model"><option value="auto">Automatic (high for front view)</option><option value="full">Standard (faster)</option><option value="heavy">High (slower, 30 MB download)</option></select></label>
       <label class="f">Camera view<select id="view"><option value="side">Side-on (from the side fence)</option><option value="back">From behind the server</option><option value="front">From the front (other end)</option></select></label>
     </div>
     <div class="row">
@@ -88,7 +88,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     <button class="go" id="go" disabled>Analyse serve</button>
     <div class="prog"><i id="bar"></i></div>
     <div id="status">Page didn’t start. Open it from its https link, not from the downloaded file.</div>
-    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 16)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
+    <details id="diag" style="font-size:13px;color:var(--mute)"><summary>Diagnostics (version 17)</summary><div id="diaglog" style="white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin-top:6px"></div><button class="sec" id="diagcopy" style="margin-top:8px">Copy diagnostics</button></details>
     <div id="lostfile">The page reloaded. <label for="file">Choose the video again</label> to see the snapshots.</div>
     <p class="tip">Film on a tripod, not handheld. Tip: drag the video to just before the toss and tap “Set start here”, then just after landing for the end. Shorter clips analyse faster.</p>
   </div>
@@ -269,6 +269,43 @@ function grayMask(cv, people, W) {
   }
   return { g, m, w: CW, h: ch };
 }
+// ---- Racket head from motion: pixels that changed between frames, at racket distance from a wrist ----
+const RW = 320, rcv = document.createElement('canvas'), rcx = rcv.getContext('2d', { willReadFrequently: true });
+let rPrev = null, racket = [];
+function grayAt(cv, w) {
+  const h = Math.max(16, Math.round(w * cv.height / cv.width));
+  rcv.width = w; rcv.height = h; rcx.drawImage(cv, 0, 0, w, h);
+  const d = rcx.getImageData(0, 0, w, h).data, g = new Uint8Array(w * h);
+  for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) >> 8;
+  return { g, w, h };
+}
+// For each wrist: the moving pixels 0.45–1.7 torso lengths away; the racket head is taken as the mean of the farthest fifth.
+function findRacket(cur, prev, shift, people, W) {
+  if (!prev || !people || !people.length) return null;
+  const s = cur.w / W, out = [];
+  for (const p of people.slice(0, 3)) {
+    const T = Math.hypot((p[11].x + p[12].x - p[23].x - p[24].x) / 2, (p[11].y + p[12].y - p[23].y - p[24].y) / 2) * s;
+    if (!(T > 4)) { out.push(null); continue; }
+    const res2 = [];
+    for (const wi of [15, 16]) {
+      const wx = p[wi].x * s, wy = p[wi].y * s, r0 = 0.45 * T, r1 = 1.7 * T, pts = [];
+      const x0 = Math.max(1, Math.floor(wx - r1)), x1 = Math.min(cur.w - 2, Math.ceil(wx + r1)), y0 = Math.max(1, Math.floor(wy - r1)), y1 = Math.min(cur.h - 2, Math.ceil(wy + r1));
+      for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+        const dd = Math.hypot(x - wx, y - wy); if (dd < r0 || dd > r1) continue;
+        const px = Math.round(x + shift[0]), py = Math.round(y + shift[1]); // same spot in the previous frame
+        if (px < 0 || py < 0 || px >= prev.w || py >= prev.h) continue;
+        if (Math.abs(cur.g[y * cur.w + x] - prev.g[py * prev.w + px]) > 28) pts.push([x, y, dd]);
+      }
+      if (pts.length < 6) { res2.push(null); continue; }
+      pts.sort((a, b) => b[2] - a[2]); const top = pts.slice(0, Math.max(3, pts.length / 5 | 0));
+      const mx = top.reduce((a, q) => a + q[0], 0) / top.length, my = top.reduce((a, q) => a + q[1], 0) / top.length;
+      res2.push({ x: +(mx / s).toFixed(1), y: +(my / s).toFixed(1), n: pts.length });
+    }
+    out.push(res2);
+  }
+  return out; // per person (same order as allP[k]): [left wrist result, right wrist result]
+}
+
 // How far the background moved from frame a to frame b (small-image pixels): b(x+dx, y+dy) ≈ a(x, y)
 function bgShift(a, b) {
   const R = 12;
@@ -337,7 +374,8 @@ const engines = {};
 const MODELS = { full: { url: MODEL_URL, mb: 9.4 }, heavy: { url: MODEL_URL.replace(/pose_landmarker_full/g, 'pose_landmarker_heavy'), mb: 30.7 } };
 const modelBufs = {};
 async function getModel(want) {
-  const mk = $('model').value === 'heavy' ? 'heavy' : 'full', key = want + '|' + mk + '|' + poseMode;
+  // From the front the arms cross the body and the standard model mixes them up; the high-accuracy model was clearly more consistent there
+  const mv = $('model').value, mk = mv === 'heavy' || (mv === 'auto' && $('view').value === 'front') ? 'heavy' : 'full', key = want + '|' + mk + '|' + poseMode;
   if (engines[key]) { engine = want; return engines[key]; }
   if (!modelBufs[mk]) {
     const M = MODELS[mk];
@@ -396,10 +434,15 @@ async function scan(model, fps, n, W, H, t0, src, label) {
         const r = poseMode === 'IMAGE' ? model.detect(cv) : model.detectForVideo(cv, tsBase);
         const all = toPts(r.landmarks, W, H, r.worldLandmarks); allP[k] = all;
         const p = pick(r.landmarks, W, H, r.worldLandmarks); out[k] = p; if (p) found++; done++;
-        try { const gm = grayMask(cv, all, W), q = W / CW; if (prevG) { const [dx, dy] = bgShift(prevG, gm); cx -= dx * q; cy -= dy * q; } prevG = gm; cam[k] = { x: Math.round(cx * 10) / 10, y: Math.round(cy * 10) / 10 }; } catch (e) {}
+        try {
+          const gm = grayMask(cv, all, W), q = W / CW; let sh = [0, 0];
+          if (prevG) { sh = bgShift(prevG, gm); cx -= sh[0] * q; cy -= sh[1] * q; } prevG = gm; cam[k] = { x: Math.round(cx * 10) / 10, y: Math.round(cy * 10) / 10 };
+          // racket: compare with the previous frame, shifted back by the camera movement (bgShift is in 160-px units)
+          const gr = grayAt(cv, RW); racket[k] = findRacket(gr, rPrev, [-sh[0] * RW / CW, -sh[1] * RW / CW], all, W); rPrev = gr;
+        } catch (e) {}
         const ts = Math.min(1, 540 / Math.max(cv.width, cv.height)); tcv.width = Math.round(cv.width * ts); tcv.height = Math.round(cv.height * ts);
         tctx.drawImage(cv, 0, 0, tcv.width, tcv.height); thumbPending++; tcv.toBlob(b => { thumbs[k] = b; thumbPending--; }, 'image/jpeg', 0.75);
-        if (done === 15 && found === 0) giveUp = true;
+        if (done === Math.max(60, Math.round(n * 0.3)) && found === 0) giveUp = true; // nobody at all in the first part: this engine isn't working
         if (done % 3 === 0) { const el = (performance.now() - t0) / 1000, left = el / done * (n - done); bar(0.5 + 0.5 * done / n); status(`${label}Checking frame ${done} of ${n}, about ${Math.ceil(left)} s left · person seen in ${found}`); }
       } });
     } catch (e) { dlog(`${engine}/decode: ${e.message || e}`); return { out, found, failed: true, err: String(e.message || e), decodeBroken: true }; }
@@ -418,7 +461,7 @@ async function scan(model, fps, n, W, H, t0, src, label) {
     allP[out.length] = toPts(r.landmarks, W, H, r.worldLandmarks);
     const p = pick(r.landmarks, W, H, r.worldLandmarks); out.push(p); if (p) found++;
     // If nothing at all is found early on, this engine or input isn't working on this phone: give up so the next one can try
-    if (i === 14 && found === 0) return { out, found, failed: true };
+    if (i === Math.max(59, Math.round(n * 0.3)) && found === 0) return { out, found, failed: true };
     if (i % 3 === 0) { const el = (performance.now() - t0) / 1000, left = el / (i + 1) * (n - i - 1); bar(0.5 + 0.5 * (i + 1) / n); status(`${label}Checking frame ${i + 1} of ${n}, about ${Math.ceil(left)} s left · person seen in ${found}`); drawPose(p); }
   }
   return { out, found, failed: false };
@@ -438,7 +481,7 @@ async function reloadVideo() {
 $('go').onclick = async () => {
   if (busy) { busy = false; return; }
   try { await vid.play(); vid.pause(); } catch (e) {}
-  busy = true; $('go').textContent = 'Stop'; frames = []; thumbs = []; cam = []; allP = []; res = null; $('report').style.display = 'none';
+  busy = true; $('go').textContent = 'Stop'; frames = []; thumbs = []; cam = []; allP = []; racket = []; rPrev = null; res = null; $('report').style.display = 'none';
   try {
     // 'Match the video' checks every real frame once (up to 60 a second)
     const fps = $('fps').value === 'auto' ? Math.min(60, Math.round(vinfo.playFps || 30)) : +$('fps').value, n = Math.max(2, Math.floor((B - A) * fps)), W = vid.videoWidth, H = vid.videoHeight;
@@ -470,7 +513,7 @@ $('go').onclick = async () => {
     dlog(`people tracked: ${sel.candidates.length}; chosen score ${sel.candidates[0] ? sel.candidates[0].score.toFixed(2) : '-'}${sel.candidates[1] ? ', next ' + sel.candidates[1].score.toFixed(2) : ''}`);
     if (sel.ambiguous && location.hash !== '#cpu') { const ch = await askServer(sel); sel = selectServer(allP, ch, { view: $('view').value }); dlog(`you chose person ${ch + 1}`); }
     frames = sel.frames.some(Boolean) ? sel.frames : s.out;
-    window.__dbg = { allP, cam, A, fps };
+    window.__dbg = { allP, cam, A, fps, racket };
     for (let w = 0; thumbPending > 0 && w < 150; w++) await new Promise(r => setTimeout(r, 20)); // let the last snapshots finish saving
     if (s.failed) { status(s.err ? `This phone wouldn’t let the page read the video’s frames (${s.err}). Open “Diagnostics” below and send a screenshot to Claude.` : `The pose model found no person in this video on this phone (${used}). Try another clip, or tell Claude this message.`); $('diag').open = true; return; }
     res = analyze(frames, { fps, hand: $('hand').value, slow: +$('slow').value, view: $('view').value, cam });
